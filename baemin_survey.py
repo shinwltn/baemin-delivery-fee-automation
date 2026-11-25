@@ -1,7 +1,4 @@
 """배달의민족 외식배달비 자동조사 엔진.
-
-2026-10-28에 전달받은 1028배민조사자동화.ipynb의 핵심 함수 정의를
-가능한 한 원문 그대로 옮겼습니다. BlueStacks와 실조사 실행은 검증되지 않았습니다.
 """
 
 import ast
@@ -27,6 +24,60 @@ import uiautomator2 as u2
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter, column_index_from_string
+from baemin_monthly import (previous_period, validate_source, validate_output,
+                            create_monthly_file, monthly_cols, result_cols)
+from functools import wraps
+from baemin_debug import capture_failure as _capture_failure
+
+
+def capture_failure(device, stage, reason, context=None, *, error=None):
+    """UI diagnostic must never interrupt the original survey or Excel writes."""
+    try:
+        output_dir = Path(__file__).resolve().parent / "debug_captures"
+        return _capture_failure(device, stage, reason, context,
+                                output_dir=output_dir, error=error)
+    except Exception as exc:
+        print(f"[UI 진단 저장 실패] {stage}: {exc}")
+        return None
+
+
+def _debug_exception(stage):
+    """Capture unexpected UI exceptions once, then preserve the original exception."""
+    def decorate(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except Exception as exc:
+                # 조사 완료 기록이 없어서 저장을 막는 예외는 앞선 UI 오류의 후속 결과다.
+                # 기존 오류 기록(A)을 다시 캡처(B)하지 않으며, 원래 예외는 그대로 전달한다.
+                if isinstance(exc, RuntimeError) and str(exc).startswith("완료되지 않은 주소지는 저장하지 않습니다:"):
+                    raise
+                if not getattr(exc, "_baemin_debug_saved", False):
+                    device = globals().get("d")
+                    if device is not None:
+                        context = {"function": func.__name__}
+                        if func.__name__ in ("set_address",):
+                            context["address"] = args[0] if args else kwargs.get("address")
+                        elif func.__name__ in ("open_store", "open_menu_search"):
+                            context["store_name"] = args[0] if args else kwargs.get("store_name")
+                        elif func.__name__ in ("survey_one", "find_replacement_candidates"):
+                            store = args[0] if args else kwargs.get("store")
+                            if isinstance(store, dict):
+                                context.update(row=store.get("row"), store_name=store.get("store"))
+                        elif func.__name__ == "survey_region":
+                            context["region"] = args[0] if args else kwargs.get("SURVEY_REGION")
+                        elif func.__name__ == "run_survey":
+                            context["mode"] = args[3] if len(args) > 3 else kwargs.get("mode")
+                        saved = capture_failure(device, stage, "예상하지 못한 Python 오류", context, error=exc)
+                        if saved:
+                            try:
+                                exc._baemin_debug_saved = True
+                            except Exception:
+                                pass
+                raise
+        return wrapped
+    return decorate
 
 
 def get_month_cols(month):
@@ -51,6 +102,7 @@ def get_result_cols(month):
     }
 
 
+@_debug_exception("홈복귀_예외")
 def go_home():
     package = d.app_current()["package"]
     for _ in range(4):
@@ -61,20 +113,26 @@ def go_home():
         if d.app_current()["package"] != package:
             d.app_start(package)
             time.sleep(3)
-    return "현재 위치를 변경할 수 있습니다." in d.dump_hierarchy()
+    home_ok = "현재 위치를 변경할 수 있습니다." in d.dump_hierarchy()
+    if not home_ok:
+        capture_failure(d, "홈복귀", "배민 홈 화면 복귀 실패")
+    return home_ok
 
 
+@_debug_exception("주소설정_예외")
 def set_address(address):
 
     # 1. 현재 주소 선택
     current_address = d.xpath('//*[contains(@content-desc,"현재 위치를 변경할 수 있습니다")]')
     if not current_address.wait(timeout=5):
         print("현재 주소 버튼 못 찾음")
+        capture_failure(d,"주소설정","현재 주소 버튼 못 찾음",{"address":address})
         return False
     current_address.click()
     address_page = d.xpath('//*[contains(@text,"도로명") or contains(@content-desc,"도로명")]')
     if not address_page.wait(timeout=5):
         print("주소 설정 화면 진입 실패")
+        capture_failure(d,"주소설정","주소 설정 화면 진입 실패",{"address":address})
         return False
 
     # 2. 주소 검색창 클릭
@@ -92,6 +150,7 @@ def set_address(address):
     box = d(focused=True)
     if not box.wait(timeout=5):
         print("주소 입력창 못 찾음")
+        capture_failure(d,"주소설정","주소 입력창 못 찾음",{"address":address})
         return False
     box.set_text(address)
     d.press("enter")
@@ -101,6 +160,7 @@ def set_address(address):
     road = next((part for part in parts if part.endswith(("대로", "로", "길"))), None)
     if not road:
         print("도로명 추출 실패:", address)
+        capture_failure(d, "주소설정", "입력 주소에서 도로명을 추출하지 못함", {"address": address})
         return False
     for _ in range(30):
         root = ET.fromstring(d.dump_hierarchy())
@@ -119,39 +179,49 @@ def set_address(address):
         time.sleep(0.3)
     else:
         print("주소 검색결과 못 찾음")
+        capture_failure(d,"주소설정","주소 검색결과 못 찾음",{"address":address})
         return False
 
     # 5. 상세주소 입력
     box = d(focused=True)
     if not box.wait(timeout=5):
         print("상세주소 입력창 못 찾음")
+        capture_failure(d,"주소설정","상세주소 입력창 못 찾음",{"address":address})
         return False
     box.set_text("정문")
 
     # 6. 주소 등록
     root = ET.fromstring(d.dump_hierarchy())
+    register_found = False
     for node in root.iter():
         if node.attrib.get("text", "") == "주소 등록":
             x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
             d.click((x1+x2)//2, (y1+y2)//2)
+            register_found = True
             break
+    if not register_found:
+        capture_failure(d, "주소설정", "주소 등록 버튼 못 찾음", {"address": address})
 
-    # 7. 팝업 저장
-    for _ in range(30):
+    # 7. 주소 10개 안내 팝업은 있을 때만 처리한다.
+    # 팝업이 없어도 다음 홈 화면 확인(8단계)으로 반드시 검증한다.
+    for _ in range(20):
         xml = d.dump_hierarchy()
         if "주소는 10개까지" in xml:
             d.click(575,923)
-            print("저장 클릭")
+            print("주소 10개 팝업 저장 클릭")
+            break
+        if "현재 위치를 변경할 수 있습니다." in xml and "검색 버튼" in xml:
+            print("주소 10개 팝업 없음 - 홈 화면 복귀 확인")
             break
         time.sleep(0.3)
     else:
-        print("주소 10개 팝업 못 찾음")
-        return False
+        print("주소 10개 팝업 미표시 - 홈 화면 확인 진행")
 
     # 8. 홈 화면 확인
     home = d.xpath('//*[@clickable="true" and' '(contains(@text,"검색")or contains(@content-desc,"검색"))]')
     if not home.wait(timeout=20):
         print("배민 첫 화면 로딩 실패")
+        capture_failure(d, "주소설정", "배민 첫 화면 로딩 실패", {"address": address})
         return False
     print("주소 설정 완료:", address)
     return True
@@ -236,10 +306,12 @@ def same_store_candidate(target_name, candidate_name, menu_name):
     return False
 
 
+@_debug_exception("대상처검색_예외")
 def open_store(store_name, item_name=None):
     search = d.xpath('//*[@clickable="true" and (contains(@text,"검색") or contains(@content-desc,"검색"))]')
     if not search.wait(timeout=5):
         print("검색창 못 찾음")
+        capture_failure(d, "대상처검색", "검색창 못 찾음", {"store_name": store_name})
         return {"status": "TECHNICAL_FAIL", "reason": "검색창 못 찾음", "candidates": []}
     search.click()
     search_names = [store_name]
@@ -256,6 +328,8 @@ def open_store(store_name, item_name=None):
         box = d(className="android.widget.EditText")
         if not box.wait(timeout=5):
             print("검색 입력창 못 찾음")
+            capture_failure(d, "대상처검색", "검색 입력창 못 찾음",
+                            {"store_name": store_name, "search_name": search_name})
             return {"status": "TECHNICAL_FAIL", "reason": "검색 입력창 못 찾음", "candidates": []}
         box.set_text(search_name)
         time.sleep(0.5)
@@ -363,6 +437,8 @@ def open_store(store_name, item_name=None):
                                 "candidates": []}
                     time.sleep(0.3)
                 print("가게 상세화면 진입 실패")
+                capture_failure(d, "대상처검색", "가게 상세화면 진입 실패",
+                                {"store_name": store_name, "selected": selected["clean_name"]})
                 return {"status": "TECHNICAL_FAIL", "reason": "가게 상세화면 진입 실패", "candidates": [selected["clean_name"]]}
             time.sleep(0.3)
 
@@ -376,6 +452,7 @@ def open_store(store_name, item_name=None):
         print("기존 대상처 없음 -> 신규 대상처 탐색 필요")
         return {"status": "REPLACEMENT_NEEDED", "reason": "신규 대상처 탐색 필요", "candidates": []}
     print("검색결과 화면 확인 실패")
+    capture_failure(d, "대상처검색", "검색결과 화면 확인 실패", {"store_name": store_name})
     return {"status": "TECHNICAL_FAIL", "reason": "검색결과 화면 확인 실패", "candidates": []}
 
 
@@ -388,6 +465,7 @@ def to_number(value):
     return None
 
 
+@_debug_exception("배달정보_예외")
 def get_delivery():
     root = ET.fromstring(d.dump_hierarchy())
 
@@ -451,6 +529,7 @@ def get_delivery():
     return result
 
 
+@_debug_exception("사업자정보_예외")
 def get_information():
     print("가게정보 클릭")
     d.click(771, 480)
@@ -481,6 +560,7 @@ def get_information():
         time.sleep(0.4)
     else:
         print("사업자정보 못 찾음")
+        capture_failure(d, "사업자정보", "스크롤 후 사업자정보 항목 못 찾음")
         return None
     root = ET.fromstring(d.dump_hierarchy())
     texts = []
@@ -502,6 +582,8 @@ def get_information():
             ""
         ).strip()
     result = {"owner": owner, "business_name": business_name, "address": business_address, "store_address": store_address}
+    if not owner and not business_name and not business_address:
+        capture_failure(d, "사업자정보", "사업자정보 주요 항목이 모두 비어 있음")
     print(result)
     return result
 
@@ -517,6 +599,7 @@ def get_texts():
     return texts
 
 
+@_debug_exception("메뉴검색진입_예외")
 def open_menu_search(store_name):
     for attempt in range(2):
         xml = d.dump_hierarchy()
@@ -600,6 +683,7 @@ def open_menu_search(store_name):
             d.swipe(450, 1200, 450, 700, duration=0.4)
             time.sleep(0.5)
     print("메뉴 영역 못 찾음")
+    capture_failure(d, "메뉴검색", "메뉴 영역 및 검색 버튼 진입 실패", {"store_name": store_name})
     print("\n현재 화면 메뉴 관련 텍스트:")
     for item in nodes:
         text = item["text"]
@@ -611,6 +695,7 @@ def open_menu_search(store_name):
     return False
 
 
+@_debug_exception("메뉴검색_예외")
 def search_menu(menu_name, menu_category=None):
     d.send_keys(menu_name)
     time.sleep(0.5)
@@ -634,6 +719,7 @@ def clean_menu_text(menu):
     return re.sub(r"[^가-힣a-z0-9]", "", text)
 
 
+@_debug_exception("메뉴추천_예외")
 def get_popular_menu_candidates(old_menu):
     texts = get_texts()
     candidates = []
@@ -710,10 +796,12 @@ def brand_name(name):
     return " ".join(parts)
 
 
+@_debug_exception("대체대상처탐색_예외")
 def find_replacement_candidates(store):
     old_store = str(store.get("store") or "").strip()
     old_menu = str(store.get("menu") or "").strip()
     if not old_menu:
+        # Missing Excel menu data, not an app UI failure; do not capture a misleading screen.
         return {"status": "TECHNICAL_FAIL", "reason": "기존 메뉴 없음", "candidates": [], "recommendation": None}
     print("\n===== 신규 대상처 탐색 =====")
     print("기존 대상처:", old_store)
@@ -722,11 +810,13 @@ def find_replacement_candidates(store):
     # 1. 기존 메뉴 검색
     search = d.xpath('//*[@clickable="true" and ' '(contains(@text,"검색") or contains(@content-desc,"검색"))]')
     if not search.wait(timeout=5):
+        capture_failure(d, "대체대상처탐색", "검색창 못 찾음", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "검색창 못 찾음", "candidates": [], "recommendation": None}
     search.click()
     time.sleep(0.5)
     box = d(className="android.widget.EditText")
     if not box.wait(timeout=5):
+        capture_failure(d, "대체대상처탐색", "검색 입력창 못 찾음", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "검색 입력창 못 찾음", "candidates": [], "recommendation": None}
     box.set_text(old_menu)
     d.press("enter")
@@ -771,6 +861,7 @@ def find_replacement_candidates(store):
             break
     if not delivery_ok or not delivery_tab_bounds:
         print("배달 탭 진입 실패")
+        capture_failure(d, "대체대상처탐색", "배달 탭 진입 실패", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "배달 탭 진입 실패", "candidates": [], "recommendation": None}
     print("배달 탭 진입 확인 완료")
 
@@ -840,6 +931,8 @@ def find_replacement_candidates(store):
             sort_state = "SINGLE"
         else:
             print("정렬 기준 및 단일 가게 카드 확인 실패")
+            capture_failure(d, "대체대상처탐색", "정렬 기준 및 단일 가게 카드 확인 실패",
+                            {"store_name": old_store, "menu": old_menu})
             return {"status": "TECHNICAL_FAIL",
                     "reason": "정렬 UI 없음 - 검색 결과 화면 확인 필요",
                     "candidates": [name for name, _ in single_cards],
@@ -879,6 +972,8 @@ def find_replacement_candidates(store):
             time.sleep(0.3)
         if not order_bounds:
             print("주문 많은 순 못 찾음")
+            capture_failure(d, "대체대상처탐색", "주문 많은 순 못 찾음",
+                            {"store_name": old_store, "menu": old_menu})
             return {"status": "TECHNICAL_FAIL", "reason": "주문 많은 순 못 찾음", "candidates": [], "recommendation": None}
         x1, y1, x2, y2 = order_bounds
         d.click((x1 + x2) // 2, (y1 + y2) // 2)
@@ -1572,6 +1667,7 @@ def compare_and_write(ws, store, delivery=None, information=None, menu_exists=No
             "comparison_complete": comparison_complete}
 
 
+@_debug_exception("개별대상처조사_예외")
 def survey_one(store, ws):
     print("\n===== 조사 시작 =====")
     print("행:", store["row"])
@@ -1643,6 +1739,8 @@ def survey_one(store, ws):
     delivery = get_delivery()
     if delivery is None:
         print("배달정보 수집 실패")
+        capture_failure(d, "배달정보", "배달정보 수집 결과 없음",
+                        {"row": store["row"], "store_name": old_store})
         return {"status": "PARTIAL_REVIEW",
                 "review": True,
                 "row": store["row"],
@@ -1655,6 +1753,8 @@ def survey_one(store, ws):
                 "candidates": []}
     if delivery["store_fee"] is None and delivery["saver_fee"] is None and delivery["one_fee"] is None:
         print("조사 보류: 배달비 3종 모두 확인 불가")
+        capture_failure(d, "배달정보", "배달비 3종 모두 확인 불가 - UI/판매 조건 점검",
+                        {"row": store["row"], "store_name": old_store})
         return {"status": "PARTIAL_REVIEW",
                 "review": True,
                 "row": store["row"],
@@ -1794,6 +1894,7 @@ def survey_one(store, ws):
     return result
 
 
+@_debug_exception("지역조사_예외")
 def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_total=None):
     if SURVEY_REGION not in region_groups:
         raise ValueError(f"조사할 수 없는 지역입니다: {SURVEY_REGION}\n"
@@ -1865,7 +1966,7 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
             previous_result = result
             write_review_note(ws, store["row"], result)
             survey_records.append({
-                "log_id": f"{SURVEY_MONTH}_{SURVEY_REGION}_{store['row']}_{datetime.now():%Y%m%d%H%M%S%f}",
+                "log_id": f"{SURVEY_YEAR}_{SURVEY_MONTH}_{SURVEY_REGION}_{store['row']}_{datetime.now():%Y%m%d%H%M%S%f}",
                 "time": datetime.now(),
                 "region": SURVEY_REGION,
                 "address_index": address_index,
@@ -2209,7 +2310,8 @@ def append_log_to_sheet(book=None,records=None):
             ),
             "메뉴 후보 상세": format_candidates(result.get("menu_candidates")),
             "상태 코드": status,
-            "조사월": SURVEY_MONTH
+            "조사월": SURVEY_MONTH,
+            "조사연도": SURVEY_YEAR
         }
         for title in data:
             if title not in columns:
@@ -2428,17 +2530,18 @@ def _run_selection(chosen, result_file):
     return {"output_file": str(output), "processed": processed, "success": success, "review_or_failed": failed}
 
 
-def _setup_data(month, file, output_file, new_survey):
-    global SURVEY_MONTH, FILE, OUTPUT_FILE, NEW_SURVEY
+def _setup_data(month, file, output_file, new_survey, year=2026):
+    global SURVEY_MONTH, SURVEY_YEAR, FILE, OUTPUT_FILE, NEW_SURVEY
     global SHEET_NAME, PREV_COLS, CURR_COLS, RESULT_COLS, wb, ws, groups, region_groups, EXCLUDED_REGIONS
     SURVEY_MONTH = month
+    SURVEY_YEAR = year
     FILE = str(file)
     OUTPUT_FILE = str(output_file)
     NEW_SURVEY = new_survey
     SHEET_NAME = "조사자료(rawdata)"
-    PREV_COLS = get_month_cols(SURVEY_MONTH - 1)
-    CURR_COLS = get_month_cols(SURVEY_MONTH)
-    RESULT_COLS = get_result_cols(SURVEY_MONTH)
+    PREV_COLS = monthly_cols(13)  # M:R 전월
+    CURR_COLS = monthly_cols(19)  # S:X 당월
+    RESULT_COLS = result_cols()   # Y:AC 결과, AD 검토대상
     if Path(FILE).resolve() == Path(OUTPUT_FILE).resolve():
         raise ValueError("FILE과 OUTPUT_FILE은 서로 다른 파일이어야 합니다.")
     output_exists = Path(OUTPUT_FILE).exists()
@@ -2455,22 +2558,25 @@ def _setup_data(month, file, output_file, new_survey):
             )
             copy2(OUTPUT_FILE, backup_path)
             print("기존 결과 파일 백업:", backup_path)
-        wb = load_workbook(FILE)
-        if "조사로그" in wb.sheetnames:
-            log_ws = wb["조사로그"]
-            if log_ws.max_row > 1:
-                log_ws.delete_rows(2, log_ws.max_row - 1)
-            if log_ws.auto_filter.ref:
-                log_ws.auto_filter.ref = f"A1:{get_column_letter(log_ws.max_column)}1"
+        if output_exists:
+            # 수동 NEW_SURVEY=True 재초기화는 백업을 남긴 뒤 완성본만 원자적으로 교체한다.
+            temp_output = Path(OUTPUT_FILE).with_name(
+                Path(OUTPUT_FILE).stem + "_new_" + datetime.now().strftime("%Y%m%d%H%M%S%f") + ".xlsx"
+            )
+            try:
+                create_monthly_file(FILE, temp_output, SURVEY_YEAR, SURVEY_MONTH)
+                os.replace(temp_output, OUTPUT_FILE)
+            finally:
+                temp_output.unlink(missing_ok=True)
         else:
-            log_ws = wb.create_sheet("조사로그")
-            log_ws["A1"] = "기록일"
-        wb.save(OUTPUT_FILE)
-        NEW_SURVEY = False
-        print("새 조사 시작 - 조사로그 0건:", OUTPUT_FILE)
-    else:
+            create_monthly_file(FILE, OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
         wb = load_workbook(OUTPUT_FILE)
-        print("기존 조사 이어하기 - 조사로그 유지:", OUTPUT_FILE)
+        NEW_SURVEY = False
+        print("새 전월·당월 조사표 생성:", OUTPUT_FILE)
+    else:
+        validate_output(OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
+        wb = load_workbook(OUTPUT_FILE)
+        print("기존 전월·당월 조사 이어하기 - 조사로그 유지:", OUTPUT_FILE)
     ws = wb[SHEET_NAME]
     print("조사월:", SURVEY_MONTH)
     print("전월 열:", PREV_COLS)
@@ -2821,12 +2927,12 @@ def _run_group_survey(group_numbers):
         run_wb.close()
 
 
+@_debug_exception("조사실행_예외")
 def run_survey(month, input_file, output_file, mode, target=None,
                new_survey=False, bluestacks_dir=r"C:\Program Files\BlueStacks_nxt",
-               preview_only=True):
+               preview_only=True, year=2026):
     """Run survey with a single configuration cell. Preview mode never writes or connects."""
-    if type(month) is not int or month not in (9, 10, 11, 12):
-        raise ValueError("기존 Excel 열 배치에서 9~12월만 검증 가능한 범위입니다. 다른 월은 열 구조 확인 후 지원해야 합니다.")
+    prev_year, prev_month = previous_period(year, month)
     if type(preview_only) is not bool or type(new_survey) is not bool:
         raise ValueError("PREVIEW_ONLY와 NEW_SURVEY는 True 또는 False로 지정하세요.")
     input_path = Path(input_file).expanduser().resolve()
@@ -2845,9 +2951,14 @@ def run_survey(month, input_file, output_file, mode, target=None,
     result_path = full_path if is_full else resurvey_path
     if result_path.resolve() == input_path:
         raise ValueError("실제 결과 파일이 원본 Excel과 같습니다.")
-    review_path = input_path if new_survey or not output_path.exists() else output_path
-    if mode in ("행", "대상처") and resurvey_path.exists() and not new_survey:
-        review_path = resurvey_path
+    # 조사 월의 전월이 원본 5행에 없으면 시작 전에 중단한다.
+    validate_source(input_path, year, month)
+    from baemin_monthly import TEMPLATE
+    if (new_survey or not result_path.exists()) and not TEMPLATE.is_file():
+        raise FileNotFoundError(f'전월·당월 양식 파일 survey_template.xlsx가 없습니다: {TEMPLATE}')
+    if result_path.exists() and not new_survey:
+        validate_output(result_path, year, month)
+    review_path = input_path if new_survey or not result_path.exists() else result_path
     sample = load_workbook(review_path, read_only=True, data_only=False)
     try:
         if "조사자료(rawdata)" not in sample.sheetnames:
@@ -2855,7 +2966,7 @@ def run_survey(month, input_file, output_file, mode, target=None,
         chosen, numbers = _read_targets(mode, target, sample)
     finally:
         sample.close()
-    print(f"조사 월: {month}월 | 모드: {mode} | 선택 대상처: {len(chosen)}개")
+    print(f"조사 월: {year}.{month}월 | 전월: {prev_year}.{prev_month}월 | 모드: {mode} | 선택 대상처: {len(chosen)}개")
     print("원본 파일:", input_path)
     print("결과 파일:", result_path)
     if is_full:
@@ -2894,9 +3005,9 @@ def run_survey(month, input_file, output_file, mode, target=None,
     _connect(bluestacks_dir)
     if mode in ("행", "대상처") and resurvey_path == full_path and not new_survey:
         # Reuse the existing full result workbook for direct row re-survey.
-        _setup_data(month, input_path, full_path, False)
+        _setup_data(month, input_path, full_path, False, year=year)
     else:
-        _setup_data(month, input_path, output_path, new_survey)
+        _setup_data(month, input_path, output_path, new_survey, year=year)
     actual = _selection_groups(chosen)
     print("실행 지역:", ", ".join(actual))
     if is_full:

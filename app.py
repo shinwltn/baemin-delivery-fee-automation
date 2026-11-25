@@ -26,6 +26,7 @@ import streamlit as st
 from streamlit.components.v1 import html as component_html
 from openpyxl import load_workbook
 from baemin_survey import run_survey
+from baemin_monthly import create_monthly_file
 
 BASE = Path(__file__).resolve().parent
 
@@ -213,7 +214,7 @@ def all_surveys() -> list[dict]:
 
 def survey_label(record: dict) -> str:
     when = record.get("created_at", "").replace("T", " ")[:16]
-    return f"{when} · {record['month']}월 {record['mode']} · {record['selected_total']}개 · {record['survey_id'][-6:]}"
+    return f"{when} · {record.get('year', 2026)}.{record['month']}월 {record['mode']} · {record['selected_total']}개 · {record['survey_id'][-6:]}"
 
 
 def latest_attempt(survey_id: str) -> Path | None:
@@ -1024,8 +1025,11 @@ def render_settings(running: bool) -> None:
             with conditions_col:
                 st.subheader('2. 조사 조건')
                 year_col,month_col=st.columns(2)
-                with year_col: st.text_input('조사 연도',value='2026',disabled=True)
-                with month_col: month=st.selectbox('조사 월',[9,10,11,12],index=1,format_func=lambda m:f'{m}월',disabled=running)
+                with year_col: year=st.number_input('조사 연도',min_value=2020,max_value=2100,value=datetime.now().year,step=1,disabled=running)
+                with month_col: month=st.selectbox('조사 월',list(range(1,13)),index=datetime.now().month-1,format_func=lambda m:f'{m}월',disabled=running)
+                year=int(year)
+                previous_year,previous_month=(year-1,12) if month==1 else (year,month-1)
+                st.caption(f'전월 {previous_year}.{previous_month}월 → 당월 {year}.{month}월 (결과는 두 달만 표시)')
 
                 mode=st.selectbox('조사 범위',['지역','행','대상처','주소','여러지역','조합','전체'],disabled=running)
                 if mode=='지역': raw_target=st.selectbox('조사 지역',REGIONS,index=9,disabled=running)
@@ -1043,7 +1047,7 @@ def render_settings(running: bool) -> None:
 
         try: target=validated_target(mode,raw_target)
         except ValueError: target=raw_target
-        signature=preview_signature('new',hash_of_excel,month,mode,target,blue_dir)
+        signature=preview_signature('new',hash_of_excel,year,month,mode,target,blue_dir)
         preview_clicked=st.button('조사 대상 미리보기',icon=':material/preview:',type='secondary',width='stretch',disabled=running)
     else:
         st.subheader("1. 저장된 작업 선택")
@@ -1071,6 +1075,7 @@ def render_settings(running: bool) -> None:
                 st.warning("이 작업은 주소지별 자동 건너뛰기 기능이 없습니다. 다시 실행하면 선택된 업체를 재조사합니다.")
             source = Path(selected_survey["input_file"])
             month = selected_survey["month"]
+            year = selected_survey.get("year", 2026)
             mode = selected_survey["mode"]
             target = selected_survey["target"]
             blue_dir = selected_survey["bluestacks_dir"]
@@ -1108,7 +1113,7 @@ def render_settings(running: bool) -> None:
                 # 엔진 자체의 대상 검증을 사용하되 실조사는 실행하지 않음.
                 with redirect_stdout(io.StringIO()):
                     result = run_survey(
-                        month=month, input_file=str(source), output_file=str(output_file),
+                        month=month, year=year, input_file=str(source), output_file=str(output_file),
                         mode=mode, target=target, new_survey=False, preview_only=True,
                     )
                 display_file = source
@@ -1125,6 +1130,7 @@ def render_settings(running: bool) -> None:
                 "signature": signature,
                 "rows": rows,
                 "month": month,
+                "year": year,
                 "mode": mode,
                 "target": target,
                 "selected_total": len(rows),
@@ -1141,9 +1147,26 @@ def render_settings(running: bool) -> None:
         st.subheader("3. 미리보기 결과")
         p1, p2 = st.columns(2)
         p1.metric("선택한 대상처", f"{preview['selected_total']:,}개")
-        p2.metric("조사 월", f"{preview['month']}월")
+        p2.metric("조사 월", f"{preview['year']}.{preview['month']}월")
         st.dataframe(preview["rows"], hide_index=True, width="stretch", height=310)
-        st.caption("결과 파일은 작업별 폴더에 자동 저장됩니다. 조사 완료 후 다운로드할 수 있어요.")
+        st.caption("원본의 5행을 기준으로 전월값만 가져와 사용자 양식(M:R 전월, S:X 당월, Y:AD 변동·검토)으로 저장합니다.")
+        if start_type == '새 조사 시작':
+            if st.button('전월·당월 빈 조사표 확인 (실조사 없이 생성)', key='monthly_preview_make'):
+                try:
+                    from tempfile import TemporaryDirectory
+                    with TemporaryDirectory() as directory:
+                        temporary = Path(directory) / '전월당월_미리보기.xlsx'
+                        create_monthly_file(preview['input_file'], temporary, preview['year'], preview['month'])
+                        st.session_state['monthly_preview_file'] = {
+                            'signature': signature, 'data': temporary.read_bytes()}
+                except Exception as exc:
+                    st.error(f'조사표 생성 실패: {exc}')
+            generated = st.session_state.get('monthly_preview_file')
+            if generated and generated.get('signature') == signature:
+                st.download_button('전월·당월 조사표 다운로드', data=generated['data'],
+                    file_name=f"{datetime.now().year}.{datetime.now().month:02d}.{datetime.now().day:02d}. 외식배달비조사(조사표).xlsx",
+                    mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    key='monthly_preview_download')
 
         if start_type == "기존 작업 이어하기":
             survey = preview["resume_survey"]
@@ -1174,11 +1197,12 @@ def render_settings(running: bool) -> None:
                     run_folder.mkdir(parents=True, exist_ok=False)
                     persisted_input = DATA_DIR / f"{survey_id}.xlsx"
                     shutil.copy2(Path(preview["input_file"]), persisted_input)
-                    base_output = run_folder / f"2026_{preview['month']:02d}_배달비조사.xlsx"
+                    base_output = run_folder / f"{datetime.now().year}.{datetime.now().month:02d}.{datetime.now().day:02d}. 외식배달비조사(조사표).xlsx"
                     survey = {
                         "survey_id": survey_id,
                         "created_at": datetime.now().isoformat(timespec="seconds"),
                         "month": preview["month"],
+                        "year": preview["year"],
                         "mode": preview["mode"],
                         "target": preview["target"],
                         "selected_total": preview["selected_total"],
@@ -1194,7 +1218,7 @@ def render_settings(running: bool) -> None:
                         raise FileNotFoundError("저장된 원본 Excel이 없습니다.")
                 current_job = launch_job(survey)
                 st.session_state["job_dir"] = str(current_job)
-                st.session_state["bm_nav_pending"] = "🛵 조사 현황"
+                # 조사 시작 후에도 Settings 화면에서 진행 상태를 볼 수 있게 유지.
                 st.session_state.pop("preview", None)
                 st.rerun()
             except Exception as exc:

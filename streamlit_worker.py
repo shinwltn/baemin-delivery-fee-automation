@@ -218,11 +218,12 @@ def main(config_path: Path) -> None:
         from baemin_survey import run_survey
 
         print("===== Streamlit 자동조사 시작 =====")
-        print(f"조사월: {config['month']}월 / 범위: {config['mode']}")
+        print(f"조사월: {config.get('year', 2026)}.{config['month']}월 / 범위: {config['mode']}")
         print(f"선택 대상처: {config['selected_total']}개")
         print("실행 방식: 기존 결과 유지 / 새 조사에서는 고유 파일 생성")
         result = run_survey(
             month=config["month"],
+            year=config.get("year", 2026),
             input_file=config["input_file"],
             output_file=config["output_file"],
             mode=config["mode"],
@@ -243,12 +244,16 @@ def main(config_path: Path) -> None:
         status["error"] = ""
         status["last_message"] = "사용자 요청으로 안전 중단했습니다. 저장된 Excel을 확인하세요."
         print("===== 사용자 요청으로 안전 중단 =====")
-    except BaseException:
+    except BaseException as exc:
         status["state"] = "failed"
-        status["error"] = traceback.format_exc()
-        status["last_message"] = "조사 중 오류 발생. 저장 파일과 상세 로그를 확인하세요."
+        # Android/Python 내부 stacktrace 수백 줄 대신 오류 핵심만 표시한다.
+        first_arg = exc.args[0] if exc.args and isinstance(exc.args[0], str) else str(exc)
+        short_message = str(first_arg).splitlines()[0][:240]
+        status["error"] = f"{type(exc).__name__}: {short_message}"
+        status["last_message"] = "조사 중 오류 발생. [UI 진단 저장]의 오류 ID 폴더에서 3개 파일을 확인하세요."
         print("===== 조사 오류 =====")
-        traceback.print_exc()
+        print(status["error"])
+        print("진단 자료가 저장되었다면 위 [UI 진단 저장]의 ID로 debug_captures 폴더를 확인하세요.")
     finally:
         status["updated_at"] = timestamp()
         status["ended_at"] = timestamp()
