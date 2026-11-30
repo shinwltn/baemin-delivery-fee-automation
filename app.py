@@ -25,8 +25,7 @@ from html import escape
 import streamlit as st
 from streamlit.components.v1 import html as component_html
 from openpyxl import load_workbook
-from baemin_survey import run_survey
-from baemin_monthly import create_monthly_file
+from baemin_survey import run_survey, create_monthly_file
 
 BASE = Path(__file__).resolve().parent
 

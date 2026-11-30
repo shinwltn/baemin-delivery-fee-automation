@@ -24,17 +24,14 @@ import uiautomator2 as u2
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter, column_index_from_string
-from baemin_monthly import (previous_period, validate_source, validate_output,
-                            create_monthly_file, monthly_cols, result_cols)
 from functools import wraps
-from baemin_debug import capture_failure as _capture_failure
 
 
 def capture_failure(device, stage, reason, context=None, *, error=None):
     """UI diagnostic must never interrupt the original survey or Excel writes."""
     try:
         output_dir = Path(__file__).resolve().parent / "debug_captures"
-        return _capture_failure(device, stage, reason, context,
+        return _capture_failure_impl(device, stage, reason, context,
                                 output_dir=output_dir, error=error)
     except Exception as exc:
         print(f"[UI 진단 저장 실패] {stage}: {exc}")
@@ -2953,7 +2950,6 @@ def run_survey(month, input_file, output_file, mode, target=None,
         raise ValueError("실제 결과 파일이 원본 Excel과 같습니다.")
     # 조사 월의 전월이 원본 5행에 없으면 시작 전에 중단한다.
     validate_source(input_path, year, month)
-    from baemin_monthly import TEMPLATE
     if (new_survey or not result_path.exists()) and not TEMPLATE.is_file():
         raise FileNotFoundError(f'전월·당월 양식 파일 survey_template.xlsx가 없습니다: {TEMPLATE}')
     if result_path.exists() and not new_survey:
@@ -3016,3 +3012,422 @@ def run_survey(month, input_file, output_file, mode, target=None,
         _run_group_survey(numbers)
         return {"output_file": str(full_path), "selected_rows": list(chosen), "preview": False}
     return _run_selection(chosen, result_path)
+
+
+# --- 기존 baemin_monthly.py 통합 (기존 내용 유지) ---
+# -*- coding: utf-8 -*-
+"""월별 누적/전월·당월 조사표를 사용자의 원본 양식으로 변환한다.
+
+이 모듈은 BlueStacks, 조사 자동화 로직에 의존하지 않는다.
+사용자 원본 파일은 읽기 전용이며 결과만 별도 파일로 만든다.
+"""
+import os
+import re
+import uuid
+from copy import copy
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+TEMPLATE = Path(__file__).resolve().with_name('survey_template.xlsx')
+MONTH_FIELDS = ('store_min', 'store_fee', 'saver_min', 'saver_fee', 'one_min', 'one_fee')
+
+
+def previous_period(year, month):
+    if type(year) is not int or not 2020 <= year <= 2100:
+        raise ValueError('조사 연도는 2020~2100 사이의 정수여야 합니다.')
+    if type(month) is not int or not 1 <= month <= 12:
+        raise ValueError('조사 월은 1~12월이어야 합니다.')
+    return (year - 1, 12) if month == 1 else (year, month - 1)
+
+
+def month_start(sheet, year, month):
+    """5행의 정확한 월 제목만 인식. '배달비 변동사항' 머리글은 무시."""
+    matches, available = [], []
+    for cell in sheet[5]:
+        label = str(cell.value or '').strip()
+        matched = re.fullmatch(r'(\d{4})\s*[.]\s*(\d{1,2})\s*월', label)
+        if matched:
+            y, m = map(int, matched.groups())
+            if 1 <= m <= 12:
+                available.append(f'{y}.{m}월')
+                if (y, m) == (year, month):
+                    matches.append(cell.column)
+    if len(matches) != 1:
+        if matches:
+            raise ValueError(f'{year}.{month}월 금액 제목이 중복되어 있습니다: {matches}')
+        raise ValueError(f'전월 {year}.{month}월 금액 열이 5행에 없습니다. 확인된 월: {", ".join(available) or "없음"}')
+    start = matches[0]
+    for offset in range(0, 6, 2):
+        if ((str(sheet.cell(7, start + offset).value or '').strip() != '최소주문액')
+                or (str(sheet.cell(7, start + offset + 1).value or '').strip() != '배달비')):
+            raise ValueError(f'{year}.{month}월의 7행에서 최소주문액/배달비 3쌍을 확인할 수 없습니다.')
+    return start
+
+
+def validate_source(source, year, month):
+    prev_year, prev_month = previous_period(year, month)
+    book = load_workbook(source, read_only=True, data_only=True)
+    try:
+        if '조사자료(rawdata)' not in book.sheetnames:
+            raise ValueError("'조사자료(rawdata)' 시트를 찾지 못했습니다.")
+        sheet = book['조사자료(rawdata)']
+        start = month_start(sheet, prev_year, prev_month)
+        has_values = any(
+            any(v is not None and str(v).strip() != '' for v in values)
+            for values in sheet.iter_rows(min_row=8, min_col=start,
+                                          max_col=start + 5, values_only=True)
+        )
+        if not has_values:
+            raise ValueError(f'전월 {prev_year}.{prev_month}월 값이 모두 비어 있습니다. 완료된 전월 조사표를 넣어 주세요.')
+        return prev_year, prev_month, start
+    finally:
+        book.close()
+
+
+def validate_output(path, year, month):
+    prev_year, prev_month = previous_period(year, month)
+    book = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if '조사자료(rawdata)' not in book.sheetnames:
+            raise ValueError('기존 결과에 조사자료(rawdata) 시트가 없습니다.')
+        sheet = book['조사자료(rawdata)']
+        previous = str(sheet['M5'].value or '').strip()
+        current = str(sheet['S5'].value or '').strip()
+        if previous != f'{prev_year}.{prev_month}월' or current != f'{year}.{month}월':
+            raise ValueError(f'기존 결과의 조사 연월은 {previous} → {current}입니다. 현재 설정 {prev_year}.{prev_month}월 → {year}.{month}월과 다릅니다. 기존 파일은 변경하지 않았습니다.')
+    finally:
+        book.close()
+
+
+def create_monthly_file(source, output, year, month):
+    """사용자 템플릿의 A:L, M:R(전월), S:X(당월), Y:AD(결과)를 보존."""
+    source, output = Path(source), Path(output)
+    prev_year, prev_month, start = validate_source(source, year, month)
+    if not TEMPLATE.is_file():
+        raise FileNotFoundError(f'프로젝트 폴더에 survey_template.xlsx가 없습니다: {TEMPLATE}')
+    if source.resolve() == output.resolve():
+        raise ValueError('원본과 결과 파일은 서로 다른 경로여야 합니다.')
+    if output.exists():
+        raise FileExistsError(f'기존 결과 파일을 덮어쓰지 않았습니다: {output}')
+    if not output.parent.is_dir():
+        raise FileNotFoundError(f'결과 저장 폴더가 없습니다: {output.parent}')
+    original = load_workbook(source, read_only=True, data_only=True)
+    result = load_workbook(TEMPLATE)
+    temporary = output.with_name(f'{output.stem}.{uuid.uuid4().hex}.writing.xlsx')
+    try:
+        src = original['조사자료(rawdata)']
+        dst = result['조사자료(rawdata)']
+        # 새 조사표 제목은 Streamlit에서 선택한 조사 연월로 설정한다.
+        dst['B2'] = f'{year}년 {month}월 외식배달비 조사'
+        dst['M5'] = f'{prev_year}.{prev_month}월'
+        dst['S5'] = f'{year}.{month}월'
+        dst['Y5'] = f'{year}.{month}월 배달비 변동사항'
+        source_rows = src.iter_rows(min_row=8, max_col=max(12, start + 5), values_only=True)
+        template_last = dst.max_row
+        for row in range(8, max(src.max_row, template_last) + 1):
+            # read_only Excel은 cell()을 여러 번 조회하면 파일을 반복 탐색하므로 한 행씩 읽는다.
+            values = next(source_rows) if row <= src.max_row else ()
+            for col in range(1, 13):
+                dst.cell(row, col).value = values[col - 1] if col <= len(values) else None
+            for offset in range(6):
+                index = start + offset - 1
+                dst.cell(row, 13 + offset).value = values[index] if index < len(values) else None
+                target = dst.cell(row, 19 + offset)
+                target.value = None
+                font = copy(target.font)
+                font.color = 'FF000000'
+                target.font = font
+            for col in range(25, 31):
+                dst.cell(row, col).value = None
+        # 전월 템플릿의 배짱할인 목록만 초기화한다. AE19 제목과 AF열/서식은 유지.
+        # 이어하기에는 create_monthly_file을 재호출하지 않으므로 기존 결과가 지워지지 않는다.
+        for row in range(20, dst.max_row + 1):
+            for col in range(31,34):
+                dst.cell(row, col).value = None  # AE열~AG열 초기화
+        for name in ('조사로그', '자동조사진행'):
+            if name in result.sheetnames:
+                sheet = result[name]
+                if sheet.max_row > 1:
+                    sheet.delete_rows(2, sheet.max_row - 1)
+        result.save(temporary)
+        # 생성 결과는 기존 파일이 존재하지 않을 때만 원자적으로 교체.
+        if output.exists():
+            raise FileExistsError(f'저장 중 다른 작업이 만든 결과가 있습니다: {output}')
+        os.replace(temporary, output)
+    finally:
+        original.close()
+        result.close()
+        temporary.unlink(missing_ok=True)
+    return output
+
+
+def monthly_cols(start):
+    from openpyxl.utils import get_column_letter
+    return {key: get_column_letter(start + i) for i, key in enumerate(MONTH_FIELDS)}
+
+
+def result_cols():
+    return {'change': 'Y', 'store_status': 'Z', 'saver_status': 'AA',
+            'one_status': 'AB', 'notes': 'AC'}
+
+# --- 기존 baemin_debug.py 통합 (capture_failure 이름 충돌만 회피) ---
+"""배민 조사 실패 진단: 오류당 화면 PNG, 필터 XML, 요약 JSON 3개만 저장.
+
+기존 _capture_failure_impl(d, stage, reason, context, output_dir=..., error=...)와 호환.
+화면 조작/조사 상태/엑셀 저장 로직을 변경하지 않음.
+"""
+from contextlib import contextmanager
+from datetime import datetime
+from itertools import product
+import json
+from pathlib import Path
+import re
+import traceback
+import xml.etree.ElementTree as ET
+
+
+def _safe_json(value):
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    except Exception:
+        return str(value)
+
+
+def _new_folder(root, now):
+    """짧은 날짜+시간+문자 ID를 사용하고, 같은 초의 중복도 피함."""
+    base = now.strftime("%y%m%d_%H%M%S")
+    root.mkdir(parents=True, exist_ok=True)
+    for size in (1, 2, 3):
+        for letters in product("ABCDEFGHIJKLMNOPQRSTUVWXYZ", repeat=size):
+            event_id = base + "_" + "".join(letters)
+            folder = root / event_id
+            try:
+                folder.mkdir(exist_ok=False)
+                return event_id, folder
+            except FileExistsError:
+                continue
+    raise RuntimeError("동일한 시각의 진단 폴더를 더 만들 수 없습니다")
+
+
+def _error_details(error):
+    """전체 Python/Android traceback 대신 실제 에러·발생 지점만 남김."""
+    if error is None:
+        return None
+    error_type = type(error).__name__
+    raw = str(error)
+    # RPCUnknownError는 첫 번째 인수에 오류 코드, 마지막 인수에 긴 Android stacktrace가 담김.
+    if getattr(error, "args", None):
+        first = str(error.args[0])
+        if first:
+            raw = first
+    first_line = raw.splitlines()[0].strip() if raw else error_type
+    details = {"type": error_type, "message": first_line[:300]}
+    all_text = str(error)
+    for arg in getattr(error, "args", ()):
+        if isinstance(arg, str) and "java.lang." in arg:
+            all_text += "\n" + arg
+    m = re.search(r"(java\.lang\.\w+):\s*([^\n\\]{1,240})", all_text)
+    if m:
+        core = m.group(1) + ": " + m.group(2).strip().rstrip("', )")
+        if core not in details["message"]:
+            details["android_cause"] = core
+    if "INJECT_EVENTS" in all_text:
+        details["key_point"] = "Android가 터치/스크롤 입력을 거부함 (INJECT_EVENTS 권한 관련)"
+    frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
+    if frames:
+        # 라이브러리 호출 스택은 제외하고, 프로젝트 소스의 가장 직접적인 발생 지점을 표시.
+        preferred = [f for f in frames if Path(f.filename).name == "baemin_survey.py" and f.name != "wrapped"]
+        frame = preferred[-1] if preferred else frames[-1]
+        details["location"] = f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})"
+        if frame.line:
+            details["code"] = frame.line.strip()
+    return details
+
+
+def _relevant_xml(xml):
+    """텍스트/설명, 클릭·입력·스크롤 요소와 해당 부모만 남겨 XML을 축소."""
+    source = ET.fromstring(xml)
+    keep_attributes = ("index", "text", "content-desc", "bounds", "class", "resource-id",
+                       "clickable", "enabled", "scrollable", "focused", "selected")
+
+    def prune(node):
+        a = node.attrib
+        if a.get("package") == "com.android.systemui" or "systemui:id/" in a.get("resource-id", ""):
+            return None
+        children = [item for child in node for item in [prune(child)] if item is not None]
+        own = (a.get("text", "").strip() or a.get("content-desc", "").strip()
+               or a.get("clickable") == "true" or a.get("scrollable") == "true"
+               or "EditText" in a.get("class", ""))
+        if not own and not children:
+            return None
+        tags = {key: a[key] for key in keep_attributes if key in a and
+                (a[key] or key in ("text", "content-desc"))}
+        mini = ET.Element(node.tag, tags)
+        mini.extend(children)
+        return mini
+
+    filtered = prune(source)
+    if filtered is None:
+        filtered = ET.Element("hierarchy")
+    ET.indent(filtered, space="  ")
+    return ET.tostring(filtered, encoding="unicode", xml_declaration=False)
+
+
+def _survey_context(error):
+    """예외 스택의 survey_one(store, ...)에서 대상 행과 가게명만 가져옴."""
+    found = {}
+    tb = error.__traceback__ if error is not None else None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "survey_one":
+            store = tb.tb_frame.f_locals.get("store")
+            if isinstance(store, dict):
+                found = {"row": store.get("row"), "store_name": store.get("store")}
+        tb = tb.tb_next
+    return {k: v for k, v in found.items() if v is not None}
+
+
+def _ui_summary(xml, stage=None):
+    """기존 inspect_current_screen처럼 내용이 있는 UI 요소만 모두 요약한다.
+
+    임의 개수 제한이나 점수순 선택은 하지 않는다. 원래 화면 순서를 유지한다.
+    """
+    root = ET.fromstring(xml)
+    parent_map = {child: parent for parent in root.iter() for child in parent}
+    ui = []
+    for node in root.iter():
+        a = node.attrib
+        t = a.get("text", "").strip()
+        desc = a.get("content-desc", "").strip()
+        if not t and not desc:
+            continue
+        if a.get("package") == "com.android.systemui" or "systemui:id/" in a.get("resource-id", ""):
+            continue
+        parent = parent_map.get(node)
+        parent_a = parent.attrib if parent is not None else {}
+        ui.append({
+            "text": t[:300],
+            "desc": desc[:300],
+            "bounds": a.get("bounds", ""),
+            "clickable": a.get("clickable", "false") == "true",
+            "parent_clickable": parent_a.get("clickable", "false") == "true",
+            "parent_bounds": parent_a.get("bounds", ""),
+            "class": a.get("class", ""),
+        })
+    return {"total": len(ui), "shown": len(ui), "elements": ui}
+
+
+def _existing_xml_before_error(error):
+    """baemin_survey.py가 이미 읽어둔 xml 변수를 재사용한다. 새 화면 조회 없음.
+
+    오류 직전 화면을 보장하지는 않으므로 '마지막 조회 화면'으로만 기록한다.
+    """
+    tb = error.__traceback__ if error is not None else None
+    found_xml, found_function = None, None
+    while tb is not None:
+        frame = tb.tb_frame
+        if Path(frame.f_code.co_filename).name == "baemin_survey.py":
+            previous = frame.f_locals.get("xml")
+            if isinstance(previous, str) and previous.lstrip().startswith("<"):
+                found_xml, found_function = previous, frame.f_code.co_name
+        tb = tb.tb_next
+    return found_xml, found_function
+
+
+def _ui_difference(before, after):
+    """이전 XML과 오류 이후 XML에서 달라진 UI 텍스트/위치만 추린다."""
+    def key(item):
+        return (item["text"], item["desc"], item["bounds"])
+
+    earlier = {key(item): item for item in before["elements"]}
+    later = {key(item): item for item in after["elements"]}
+    added = [item for item in after["elements"] if key(item) not in earlier]
+    removed = [item for item in before["elements"] if key(item) not in later]
+    return {
+        "changed": bool(added or removed),
+        "before_count": before["total"],
+        "after_count": after["total"],
+        "appeared": added,
+        "disappeared": removed,
+    }
+
+
+def _capture_failure_impl(d, stage, reason, context=None, *, output_dir="debug_captures", error=None):
+    """오류당 {ID}.png, {ID}.xml, {ID}.json만 생성."""
+    now = datetime.now()
+    event_id, folder = _new_folder(Path(output_dir), now)
+    files = {"screenshot": f"{event_id}.png", "xml": f"{event_id}.xml", "summary": f"{event_id}.json"}
+    merged_context = {**_survey_context(error), **(context or {})}
+    info = {
+        "error_id": event_id,
+        "time": now.isoformat(timespec="milliseconds"),
+        "stage": str(stage),
+        "reason": str(reason),
+        "context": _safe_json(merged_context),
+        "error": _error_details(error),
+        "ui": {"total": 0, "shown": 0, "elements": []},
+        "files": files,
+        "folder": str(folder.resolve()),
+        "guide": f"debug_captures/{event_id}/ 폴더에서 {event_id}.png(화면), {event_id}.xml(필터된 UI), {event_id}.json(요약)을 확인하세요.",
+    }
+    capture_errors = {}
+    try:
+        xml = d.dump_hierarchy()
+        (folder / files["xml"]).write_text(_relevant_xml(xml), encoding="utf-8")
+        info["ui"] = _ui_summary(xml, stage)
+        # 새 화면을 미리 캡처하지 않고, 기존 조사 코드가 이미 읽은 xml만 비교한다.
+        previous_xml, previous_function = _existing_xml_before_error(error)
+        if previous_xml is not None:
+            try:
+                previous_ui = _ui_summary(previous_xml, stage)
+                info["ui_comparison"] = {
+                    "source": f"{previous_function}()의 기존 xml 변수 (마지막 조회 화면)",
+                    "note": "두 XML 조회 사이의 순간적인 화면 변화는 확인할 수 없음",
+                    **_ui_difference(previous_ui, info["ui"]),
+                }
+            except ET.ParseError:
+                pass
+    except Exception as exc:
+        capture_errors["xml"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    try:
+        path = folder / files["screenshot"]
+        result = d.screenshot(str(path))
+        if not path.is_file() and hasattr(result, "save"):
+            result.save(str(path))
+        if not path.is_file():
+            capture_errors["screenshot"] = "화면 캡처 저장 실패"
+    except Exception as exc:
+        capture_errors["screenshot"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    if capture_errors:
+        info["capture_errors"] = capture_errors
+    (folder / files["summary"]).write_text(
+        json.dumps(info, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
+    print(f"[UI 진단 저장] {event_id} | {stage}: {reason} | {Path(output_dir).name}/{event_id}")
+    return str(folder)
+
+
+def check_xpath(d, xpath, stage, timeout=5, context=None, *, output_dir="debug_captures"):
+    try:
+        selector = d.xpath(xpath)
+        if selector.wait(timeout=timeout):
+            return selector
+        _capture_failure_impl(d, stage, "필수 UI 요소 없음", {**(context or {}), "xpath": xpath}, output_dir=output_dir)
+        return None
+    except Exception as exc:
+        _capture_failure_impl(d, stage, "XPath 검사 예외", {**(context or {}), "xpath": xpath}, output_dir=output_dir, error=exc)
+        raise
+
+
+@contextmanager
+def trace_step(d, stage, context=None, *, output_dir="debug_captures"):
+    print(f"[단계 시작] {stage}")
+    try:
+        yield
+    except Exception as exc:
+        _capture_failure_impl(d, stage, "실행 중 예외", context=context, output_dir=output_dir, error=exc)
+        raise
+    else:
+        print(f"[단계 종료] {stage}")
