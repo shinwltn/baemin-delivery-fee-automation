@@ -99,12 +99,50 @@ def get_result_cols(month):
     }
 
 
+def dismiss_baemin_promo_popup():
+    """배민 홍보 팝업의 '닫기' 버튼만 찾아 닫는다."""
+    dismissed = False
+    for _ in range(3):
+        try:
+            root = ET.fromstring(d.dump_hierarchy())
+            popup = next((node for node in root.iter() if node.attrib.get("resource-id", "").endswith("com_braze_inappmessage_html")), None)
+            if popup is None:
+                return dismissed
+
+            close = next((node for node in popup.iter() if node.attrib.get("text") == "닫기" and node.attrib.get("clickable") == "true"), None)
+            if close is None:
+                print("홍보 팝업 닫기 버튼을 찾지 못함")
+                return False
+
+            bounds = get_bounds(close)
+            if bounds is None:
+                print("홍보 팝업 닫기 버튼 좌표 확인 실패")
+                return False
+
+            x1, y1, x2, y2 = bounds
+            d.click((x1 + x2) // 2, (y1 + y2) // 2)
+            print("홍보 팝업 X 클릭")
+            dismissed = True
+            time.sleep(0.5)
+        except Exception as exc:
+            print("홍보 팝업 닫기 오류:", exc)
+            return False
+
+    remaining = ET.fromstring(d.dump_hierarchy())
+    if any(node.attrib.get("resource-id", "").endswith("com_braze_inappmessage_html") for node in remaining.iter()):
+        print("홍보 팝업이 닫히지 않음")
+        return False
+    return dismissed
+
+
 @_debug_exception("홈복귀_예외")
 def go_home():
     package = d.app_current()["package"]
     home_text = "현재 위치를 변경할 수 있습니다"
     def is_home():
-        return home_text in d.dump_hierarchy()
+        dismiss_baemin_promo_popup()
+        xml = d.dump_hierarchy()
+        return home_text in xml and "com_braze_inappmessage_html" not in xml
     # 1. 이미 홈 화면인지 확인
     if is_home():
         return True
@@ -149,6 +187,7 @@ def go_home():
 def set_address(address):
 
     # 1. 현재 주소 선택
+    dismiss_baemin_promo_popup()
     current_address = d.xpath('//*[contains(@content-desc,"현재 위치를 변경할 수 있습니다")]')
     if not current_address.wait(timeout=5):
         print("현재 주소 버튼 못 찾음")
@@ -157,9 +196,14 @@ def set_address(address):
     current_address.click()
     address_page = d.xpath('//*[contains(@text,"도로명") or contains(@content-desc,"도로명")]')
     if not address_page.wait(timeout=5):
-        print("주소 설정 화면 진입 실패")
-        capture_failure(d,"주소설정","주소 설정 화면 진입 실패",{"address":address})
-        return False
+        if dismiss_baemin_promo_popup():
+            print("홍보 팝업으로 주소 이동 차단 → 주소 버튼 재클릭")
+            if current_address.wait(timeout=3):
+                current_address.click()
+        if not address_page.wait(timeout=5):
+            print("주소 설정 화면 진입 실패")
+            capture_failure(d,"주소설정","주소 설정 화면 진입 실패",{"address":address})
+            return False
 
     # 2. 주소 검색창 클릭
     root = ET.fromstring(d.dump_hierarchy())
