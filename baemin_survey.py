@@ -102,18 +102,47 @@ def get_result_cols(month):
 @_debug_exception("홈복귀_예외")
 def go_home():
     package = d.app_current()["package"]
-    for _ in range(4):
-        if "현재 위치를 변경할 수 있습니다"in d.dump_hierarchy():
-            return True
-        d.press("back")
-        time.sleep(1)
-        if d.app_current()["package"] != package:
-            d.app_start(package)
-            time.sleep(3)
-    home_ok = "현재 위치를 변경할 수 있습니다." in d.dump_hierarchy()
-    if not home_ok:
-        capture_failure(d, "홈복귀", "배민 홈 화면 복귀 실패")
-    return home_ok
+    home_text = "현재 위치를 변경할 수 있습니다"
+    def is_home():
+        return home_text in d.dump_hierarchy()
+    # 1. 이미 홈 화면인지 확인
+    if is_home():
+        return True
+    # 2. 뒤로 가기로 복구
+    for attempt in range(4):
+        print(f"홈 복귀 시도: {attempt + 1}/4")
+        try:
+            d.press("back")
+            time.sleep(1)
+            if is_home():
+                print("홈 복귀 성공")
+                return True
+            if d.app_current()["package"] != package:
+                d.app_start(package)
+                time.sleep(3)
+                if is_home():
+                    print("앱 재진입 후 홈 복귀 성공")
+                    return True
+        except Exception as e:
+            print("뒤로 가기 복구 오류:", e)
+            break
+    # 3. 뒤로 가기 실패 시 배민 앱 재시작
+    print("홈 복귀 실패 → 배민 앱 강제 재시작")
+    try:
+        d.app_stop(package)
+        time.sleep(2)
+        d.app_start(package)
+        # 앱 로딩 대기 및 홈 화면 확인
+        for _ in range(20):
+            time.sleep(1)
+            if is_home():
+                print("배민 앱 재시작 및 홈 복귀 성공")
+                return True
+    except Exception as e:
+        print("배민 앱 재시작 오류:", e)
+    print("최종 홈 복귀 실패")
+    capture_failure(d, "홈복귀", "배민 홈 화면 복귀 실패")
+    return False
 
 
 @_debug_exception("주소설정_예외")
@@ -312,9 +341,18 @@ def open_store(store_name, item_name=None):
         return {"status": "TECHNICAL_FAIL", "reason": "검색창 못 찾음", "candidates": []}
     search.click()
     search_names = [store_name]
-    alt_name = store_name.replace("직영", "")
+    alt_name = store_name.replace("직영", "").strip()
     if alt_name != store_name:
         search_names.append(alt_name)
+    parts = clean_result_name(store_name).split()
+    if len(parts) >= 2:
+        branch = parts[-1]
+        match = re.fullmatch(r"(.+?)(?:\d+호)?점", branch)
+        if match:
+            branch_base = match.group(1)
+            search_names.append(f"{parts[0]} {branch_base}점")
+            search_names.append(f"{parts[0]} {branch_base}")
+    search_names = list(dict.fromkeys(search_names))
     same_store_candidates = []
     saw_store_card = False
     saw_no_result_message = False
@@ -325,8 +363,7 @@ def open_store(store_name, item_name=None):
         box = d(className="android.widget.EditText")
         if not box.wait(timeout=5):
             print("검색 입력창 못 찾음")
-            capture_failure(d, "대상처검색", "검색 입력창 못 찾음",
-                            {"store_name": store_name, "search_name": search_name})
+            capture_failure(d, "대상처검색", "검색 입력창 못 찾음", {"store_name": store_name, "search_name": search_name})
             return {"status": "TECHNICAL_FAIL", "reason": "검색 입력창 못 찾음", "candidates": []}
         box.set_text(search_name)
         time.sleep(0.5)
@@ -434,8 +471,7 @@ def open_store(store_name, item_name=None):
                                 "candidates": []}
                     time.sleep(0.3)
                 print("가게 상세화면 진입 실패")
-                capture_failure(d, "대상처검색", "가게 상세화면 진입 실패",
-                                {"store_name": store_name, "selected": selected["clean_name"]})
+                capture_failure(d, "대상처검색", "가게 상세화면 진입 실패", {"store_name": store_name, "selected": selected["clean_name"]})
                 return {"status": "TECHNICAL_FAIL", "reason": "가게 상세화면 진입 실패", "candidates": [selected["clean_name"]]}
             time.sleep(0.3)
 
@@ -794,41 +830,65 @@ def brand_name(name):
 
 
 @_debug_exception("대체대상처탐색_예외")
-def find_replacement_candidates(store):
+def find_replacement_candidates(store, ws):
     old_store = str(store.get("store") or "").strip()
     old_menu = str(store.get("menu") or "").strip()
     if not old_menu:
-        # Missing Excel menu data, not an app UI failure; do not capture a misleading screen.
-        return {"status": "TECHNICAL_FAIL", "reason": "기존 메뉴 없음", "candidates": [], "recommendation": None}
+        return {"status": "REPLACEMENT_REVIEW", "reason": "기존 메뉴 정보 없음", "candidates": [], "recommendation": None}
     print("\n===== 신규 대상처 탐색 =====")
     print("기존 대상처:", old_store)
     print("검색 메뉴:", old_menu)
 
-    # 1. 기존 메뉴 검색
-    search = d.xpath('//*[@clickable="true" and ' '(contains(@text,"검색") or contains(@content-desc,"검색"))]')
+    # 1. 조사 기준월의 직전 월 배달비 자동 조회
+    row = store["row"]
+    target_year, target_month = previous_period(SURVEY_YEAR, SURVEY_MONTH)
+    month_col = None
+    for col in range(1, ws.max_column + 1):
+        header = str(ws.cell(5, col).value or "").replace(" ", "")
+        if re.fullmatch(rf"{target_year}\.0?{target_month}월", header):
+            month_col = col
+            break
+    if month_col is None:
+        raise ValueError(f"{target_year}년 {target_month}월 조사자료 열을 찾을 수 없습니다.")
+    fee_labels = {"가게배달": 1, "알뜰배달": 3, "한집배달": 5}
+    prev_fees = {}
+    for label, offset in fee_labels.items():
+        value = money(ws.cell(row, month_col + offset).value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            prev_fees[label] = int(value)
+    prev_min_fee = min(prev_fees.values()) if prev_fees else None
+    prev_orders = {}
+    for label, offset in fee_labels.items():
+        value = money(ws.cell(row, month_col + offset - 1).value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            prev_orders[label] = int(value)
+    prev_min_order = min(prev_orders.values()) if prev_orders else None
+    print(f"{target_year}년 {target_month}월 배달비:", {label: prev_fees.get(label) for label in fee_labels})
+    print("기존 최저 배달비:", prev_min_fee)
+    print("기존 최소주문금액:", prev_min_order)
+
+    # 2. 기존 메뉴 검색
+    search = d.xpath('//*[@clickable="true" and (contains(@text,"검색") or contains(@content-desc,"검색"))]')
     if not search.wait(timeout=5):
+        print("검색창 못 찾음")
         capture_failure(d, "대체대상처탐색", "검색창 못 찾음", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "검색창 못 찾음", "candidates": [], "recommendation": None}
     search.click()
     time.sleep(0.5)
     box = d(className="android.widget.EditText")
     if not box.wait(timeout=5):
+        print("검색 입력창 못 찾음")
         capture_failure(d, "대체대상처탐색", "검색 입력창 못 찾음", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "검색 입력창 못 찾음", "candidates": [], "recommendation": None}
     box.set_text(old_menu)
     d.press("enter")
     time.sleep(1)
 
-    # 2. 배달 탭
+    # 3. 배달 탭 진입
     delivery_ok = False
-    delivery_tab_bounds = None
     for attempt in range(3):
         root = ET.fromstring(d.dump_hierarchy())
-        delivery_node = None
-        for node in root.iter():
-            if node.attrib.get("content-desc", "").strip() == "배달 탭":
-                delivery_node = node
-                break
+        delivery_node = next((node for node in root.iter() if node.attrib.get("content-desc", "").strip() == "배달 탭"), None)
         if delivery_node is None:
             time.sleep(0.5)
             continue
@@ -836,163 +896,86 @@ def find_replacement_candidates(store):
         if not bounds:
             time.sleep(0.5)
             continue
-        delivery_tab_bounds = bounds
         if delivery_node.attrib.get("selected", "false") == "true":
             delivery_ok = True
             break
         x1, y1, x2, y2 = bounds
         print(f"배달 탭 클릭 시도 {attempt + 1}")
-        d.click((x1 + x2) // 2, (y1 + y2) // 2)
+        d.click((x1+x2)//2, (y1+y2)//2)
         time.sleep(1)
         root = ET.fromstring(d.dump_hierarchy())
-        for node in root.iter():
-            if node.attrib.get("content-desc", "").strip() != "배달 탭":
-                continue
-            checked_bounds = get_bounds(node)
-            if checked_bounds:
-                delivery_tab_bounds = checked_bounds
-            if node.attrib.get("selected", "false") == "true":
-                delivery_ok = True
+        if any(node.attrib.get("content-desc", "").strip() == "배달 탭" and node.attrib.get("selected", "false") == "true" for node in root.iter()):
+            delivery_ok = True
             break
-        if delivery_ok:
-            break
-    if not delivery_ok or not delivery_tab_bounds:
+    if not delivery_ok:
         print("배달 탭 진입 실패")
         capture_failure(d, "대체대상처탐색", "배달 탭 진입 실패", {"store_name": old_store, "menu": old_menu})
         return {"status": "TECHNICAL_FAIL", "reason": "배달 탭 진입 실패", "candidates": [], "recommendation": None}
     print("배달 탭 진입 확인 완료")
 
-    # 3. 검색결과 확인
-    root = ET.fromstring(d.dump_hierarchy())
-    screen_texts = [node.attrib.get("text", "").strip() for node in root.iter() if node.attrib.get("text", "").strip()]
-    no_direct_result = ("검색어와 비슷한 결과를 찾아봤어요." in screen_texts and "이런 메뉴나 가게는 어때요?" in screen_texts)
-    if no_direct_result:
-        print("대체 대상처 검색결과 없음")
-        return {"status": "NO_REPLACEMENT_CANDIDATE", "reason": "대체 대상처 없음", "candidates": [], "recommendation": None}
-
-    # 4. 검색어 보정 안내문 확인
-    correction_hint_bounds = None
-    correction_hint_text = None
-    for node in root.iter():
-        text = node.attrib.get("text", "").strip()
-        if text.endswith("찾으시는 것 같아요."):
-            correction_hint_bounds = get_bounds(node)
-            correction_hint_text = text
-            break
-    if correction_hint_bounds:
-        print("검색어 보정 안내문 감지:", correction_hint_text)
-
-    # 5. 주문 많은 순
-    sort_bounds = None
-    sort_state = None
-    for _ in range(20):
+    # 4. 기본순 검색결과 수집
+    print("기본순 검색결과에서 상위 5개 수집")
+    card_nodes = []
+    no_result = False
+    screen_width, screen_height = d.window_size()
+    for attempt in range(10):
         root = ET.fromstring(d.dump_hierarchy())
+        xml = ET.tostring(root, encoding="unicode")
+        if "검색어와 비슷한 결과를 찾아봤어요." in xml and "이런 메뉴나 가게는 어때요?" in xml:
+            no_result = True
+            break
+        if any(phrase in xml for phrase in ["검색 결과가 없어요", "검색결과가 없어요", "검색 결과가 없습니다", "검색결과가 없습니다"]):
+            no_result = True
+            break
+        card_nodes = []
         for node in root.iter():
-            text = node.attrib.get("text", "").strip()
-            desc = node.attrib.get("content-desc", "").strip()
+            if node.attrib.get("clickable") != "true":
+                continue
             bounds = get_bounds(node)
             if not bounds:
                 continue
-            if "주문 많은 순" in text or "주문 많은 순" in desc:
-                sort_bounds = bounds
-                sort_state = "ORDER"
-                break
-            if text == "기본순" or desc == "기본순":
-                sort_bounds = bounds
-                sort_state = "DEFAULT"
-                break
-        if sort_bounds:
-            break
-        if (any(re.fullmatch(r"배달\s*1", n.attrib.get("text", "").strip()) for n in root.iter())
-                and any(n.attrib.get("text", "").strip().startswith("최소주문")
-                        for n in root.iter())):
+            x1, y1, x2, y2 = bounds
+            if not (x1 == 0 and x2 >= screen_width * 0.9 and 300 <= y1 < screen_height and y2-y1 >= 150):
+                continue
+            values = [child.attrib.get("text", "").strip() or child.attrib.get("content-desc", "").strip() for child in node.iter()]
+            if not any(value.startswith("최소주문") for value in values):
+                continue
+            card_nodes.append((y1, node))
+        if card_nodes:
             break
         time.sleep(0.3)
-    if not sort_bounds:
-        root = ET.fromstring(d.dump_hierarchy())
-        single_cards = []
-        for node in root.iter():
-            desc = node.attrib.get("content-desc", "").strip()
-            bounds = get_bounds(node)
-            if not desc or not bounds:
-                continue
-            x1, y1, x2, y2 = bounds
-            if x1 >= 100 or not (200 <= y1 < 1500) or y2 - y1 < 90:
-                continue
-            if any(n.attrib.get("text", "").strip().startswith("최소주문")
-                   and (lambda b: bool(b) and y1 <= b[1] <= y2 + 15)(get_bounds(n))
-                   for n in root.iter()):
-                single_cards.append((desc, bounds))
-        if len(single_cards) == 1:
-            print("검색 결과 1개 확인 → 정렬 생략")
-            sort_state = "SINGLE"
-        else:
-            print("정렬 기준 및 단일 가게 카드 확인 실패")
-            capture_failure(d, "대체대상처탐색", "정렬 기준 및 단일 가게 카드 확인 실패",
-                            {"store_name": old_store, "menu": old_menu})
-            return {"status": "TECHNICAL_FAIL",
-                    "reason": "정렬 UI 없음 - 검색 결과 화면 확인 필요",
-                    "candidates": [name for name, _ in single_cards],
-                    "recommendation": None}
-    if sort_state == "SINGLE":
-        pass
-    elif sort_state == "ORDER":
-        print("이미 주문 많은 순 상태")
-    else:
-        x1, y1, x2, y2 = sort_bounds
-        sort_x = (x1 + x2) // 2
-        if correction_hint_bounds:
-            hx1, hy1, hx2, hy2 = correction_hint_bounds
-            sort_y = hy1 - 60
-            print("기본순 기준 위치:", sort_bounds)
-            print("검색어 보정 안내문 위치:", correction_hint_bounds)
-            print("보정 안내문 기준 정렬 버튼 클릭:", (sort_x, sort_y))
-        else:
-            sort_y = y1 - 22
-            print("기본순 기준 위치:", sort_bounds)
-            print("정렬 버튼 상대좌표 클릭:", (sort_x, sort_y))
-        d.click(sort_x, sort_y)
-        order_bounds = None
-        for attempt in range(20):
-            root = ET.fromstring(d.dump_hierarchy())
-            for node in root.iter():
-                text = node.attrib.get("text", "").strip()
-                desc = node.attrib.get("content-desc", "").strip()
-                if "주문 많은 순" in text or "주문 많은 순" in desc:
-                    order_bounds = get_bounds(node)
-                    if order_bounds:
-                        break
-            if order_bounds:
-                break
-            if attempt == 6:
-                d.click(sort_x, sort_y)
-            time.sleep(0.3)
-        if not order_bounds:
-            print("주문 많은 순 못 찾음")
-            capture_failure(d, "대체대상처탐색", "주문 많은 순 못 찾음",
-                            {"store_name": old_store, "menu": old_menu})
-            return {"status": "TECHNICAL_FAIL", "reason": "주문 많은 순 못 찾음", "candidates": [], "recommendation": None}
-        x1, y1, x2, y2 = order_bounds
-        d.click((x1 + x2) // 2, (y1 + y2) // 2)
-        time.sleep(1)
-        print("주문 많은 순 선택 완료")
+    if no_result:
+        print("대체 대상처 검색결과 없음")
+        return {"status": "NO_REPLACEMENT_CANDIDATE", "reason": "대체 대상처 검색결과 없음", "candidates": [], "recommendation": None, "order_sorted": False}
+    if not card_nodes:
+        print("검색결과 가게 카드 인식 실패 → 사람확인")
+        capture_failure(d, "대체대상처탐색", "검색결과 가게 카드 인식 실패", {"store_name": old_store, "menu": old_menu})
+        return {"status": "REPLACEMENT_REVIEW", "reason": "검색결과 가게 카드 확인 필요", "candidates": [], "recommendation": None, "order_sorted": False}
+    card_nodes.sort(key=lambda x: x[0])
+    card_nodes = card_nodes[:5]
+    print("기본순 수집 대상:", len(card_nodes), "개")
 
-    # 6. 후보 수집
-    root = ET.fromstring(d.dump_hierarchy())
-    old_clean = old_menu.replace(" ", "").lower()
+    # 5. 업종 판단 키워드
+    food_terms = ("밀면", "냉면", "칼국수", "쌀국수", "잔치국수", "국수", "라멘", "우동",
+                  "족발", "보쌈", "파스타", "필라프", "리조또", "초밥", "스시",
+                  "돈까스", "돈가스", "국밥", "순대", "짬뽕", "짜장", "마라탕",
+                  "김밥", "떡볶이", "피자", "치킨", "햄버거", "버거",
+                  "샐러드", "샌드위치", "토스트", "카레", "찜닭", "삼계탕",
+                  "설렁탕", "갈비탕", "김치찌개", "된장찌개", "커피", "베이커리")
+    expected_terms = [term for term in food_terms if term in old_menu]
+    if not expected_terms:
+        reference = " ".join([old_store, str(store.get("item") or "")])
+        expected_terms = [term for term in food_terms if term in reference]
+    print("업종 판단 키워드:", expected_terms)
+
+    # 6. 후보 정보 추출 및 점수 계산
     candidates = []
-    for node in root.iter():
-        if node.attrib.get("clickable") != "true":
-            continue
-        bounds = get_bounds(node)
-        if not bounds:
-            continue
-        x1, y1, x2, y2 = bounds
-        if not (x1 == 0
-                and x2 >= 850
-                and 300 <= y1 < 1600
-                and (y2 - y1) >= 150):
-            continue
+    old_clean = old_menu.replace(" ", "").lower()
+    old_brand = brand_name(old_store)
+    old_brand_tokens = [re.sub(r"[^가-힣a-z0-9]", "", token.lower()) for token in old_brand.split()]
+    old_brand_tokens = [token for token in old_brand_tokens if len(token) >= 3]
+
+    for _, node in card_nodes:
         texts = []
         descs = []
         values = []
@@ -1009,195 +992,206 @@ def find_replacement_candidates(store):
                     descs.append(desc)
                 if desc not in values:
                     values.append(desc)
-        if not any(value.startswith("최소주문") for value in values):
-            continue
         raw_store_name = descs[0] if descs else ""
         if not raw_store_name:
             continue
         store_name = clean_result_name(raw_store_name)
+        is_preparing = "준비중" in raw_store_name
+
         menu_name = ""
-        for text in texts:
-            if text == raw_store_name or text == store_name:
+        for value in texts:
+            if value in (raw_store_name, store_name):
                 continue
-            if re.fullmatch(r"\d+\.\d", text):
+            if re.fullmatch(r"\d+\.\d", value) or re.fullmatch(r"\([\d,]+\)", value):
                 continue
-            if re.fullmatch(r"\([\d,]+\)", text):
+            if value in ("광고", "가게배달", "알뜰배달", "한집배달", "픽업가능", "예약가능", ","):
                 continue
-            if text in ["광고", "가게배달", "알뜰배달", "한집배달",
-                        "픽업가능", "예약가능", ","]:
+            if value.startswith(("최소주문", "배달팁")):
                 continue
-            if text.startswith("최소주문"):
-                continue
-            menu_name = text
+            menu_name = value
             break
+
+        min_order = None
+        for i, value in enumerate(values):
+            match = re.search(r"최소주문(?:금액)?\s*[:：]?\s*([\d,]+)\s*원", value)
+            if match:
+                min_order = int(match.group(1).replace(",", ""))
+                break
+            if value.replace(" ", "") in ("최소주문", "최소주문금액"):
+                for next_value in values[i+1:i+3]:
+                    match = re.fullmatch(r"([\d,]+)\s*원", next_value)
+                    if match:
+                        min_order = int(match.group(1).replace(",", ""))
+                        break
+                if min_order is not None:
+                    break
         menu_clean = menu_name.replace(" ", "").lower()
         similarity = SequenceMatcher(None, old_clean, menu_clean).ratio()
+        menu_match = bool(len(old_clean) >= 2 and old_clean in menu_clean)
+        if menu_match:
+            similarity = max(similarity, 0.80)
+
         review_count = 0
         for value in values:
-            match = re.fullmatch(r"([\d,]+)개", value)
+            match = re.fullmatch(r"(?:\(([\d,]+)\)|([\d,]+)개)", value)
             if match:
-                review_count = int(match.group(1).replace(",", ""))
+                review_count = int((match.group(1) or match.group(2)).replace(",", ""))
                 break
+
+        # 7. 후보 배달비 및 유형 확인
         delivery_fee = None
         fee_match = re.search(r"배달팁\s*([\d,]+)\s*원", raw_store_name)
-        if fee_match and "할인" not in " ".join(values) and "할인" not in raw_store_name:
+        has_discount = "할인" in " ".join(values)
+        if fee_match and not has_discount:
             delivery_fee = int(fee_match.group(1).replace(",", ""))
-        if delivery_fee is None and "할인" not in " ".join(values) and "할인" not in raw_store_name:
-            for i, value in enumerate(values):
-                if value not in ["가게배달", "알뜰배달", "한집배달"]:
-                    continue
-                for fee_text in values[i + 1:i + 5]:
-                    match = re.fullmatch(r"([\d,]+)(?:~([\d,]+))?원", fee_text.replace(" ", ""))
-                    if match:
-                        fee = match.group(2) or match.group(1)
-                        delivery_fee = int(fee.replace(",", ""))
-                        break
-                if delivery_fee is not None:
-                    break
 
-        # 7. 점수
-        old_brand = brand_name(old_store)
+        candidate_fees = {}
+        visible_types = set()
+        for i, value in enumerate(values):
+            for label, key in fee_labels.items():
+                if value == label or label in value:
+                    visible_types.add(key)
+                match = re.search(rf"{label}\s*[:：]?\s*(?:배달팁\s*)?([\d,]+)(?:~([\d,]+))?\s*원", value)
+                if match and not has_discount:
+                    candidate_fees[key] = int((match.group(2) or match.group(1)).replace(",", ""))
+                if value == label and key not in candidate_fees and not has_discount:
+                    for fee_text in values[i+1:i+6]:
+                        if fee_text in fee_labels or fee_text.startswith("최소주문"):
+                            break
+                        match = re.fullmatch(r"([\d,]+)(?:~([\d,]+))?원", fee_text.replace(" ", ""))
+                        if match:
+                            candidate_fees[key] = int((match.group(2) or match.group(1)).replace(",", ""))
+                            break
+
+        # 배달팁만 표시된 경우 유형이 하나로 확인될 때만 연결
+        if delivery_fee is not None and not candidate_fees and len(visible_types) == 1:
+            candidate_fees[next(iter(visible_types))] = delivery_fee
+        if delivery_fee is None and candidate_fees:
+            delivery_fee = min(candidate_fees.values())
+
+        # 8. 기존 최저 배달비 및 최소주문금액 비교
+        fee_comparisons = []
+        fee_score = 0
+        if prev_min_fee is not None and delivery_fee is not None:
+            difference = abs(prev_min_fee - delivery_fee)
+            if difference == 0:
+                fee_score = 15
+            elif difference <= 500:
+                fee_score = 13
+            elif difference <= 1000:
+                fee_score = 10
+            elif difference <= 1500:
+                fee_score = 7
+            elif difference <= 2000:
+                fee_score = 4
+            fee_comparisons.append({"type":"최저 배달비","old_fee":prev_min_fee,"new_fee":delivery_fee,"difference":difference,"score":fee_score})
+        min_score = 0
+        min_difference = None
+        if prev_min_order is not None and min_order is not None:
+            min_difference = abs(prev_min_order - min_order)
+            if min_difference == 0:
+                min_score = 20
+            elif min_difference <= 1000:
+                min_score = 17
+            elif min_difference <= 2000:
+                min_score = 14
+            elif min_difference <= 3000:
+                min_score = 11
+            elif min_difference <= 5000:
+                min_score = 7
+            elif min_difference <= 7000:
+                min_score = 3
+                
+        # 9. 브랜드·메뉴·업종 점수
         new_brand = brand_name(store_name)
-        old_brand_tokens = [re.sub(r"[^가-힣a-z0-9]", "", token.lower()) for token in old_brand.split()]
         new_brand_tokens = [re.sub(r"[^가-힣a-z0-9]", "", token.lower()) for token in new_brand.split()]
-        old_brand_tokens = [token for token in old_brand_tokens if len(token) >= 3]
         new_brand_tokens = [token for token in new_brand_tokens if len(token) >= 3]
-        brand_match = (old_brand == new_brand or any(token in new_brand_tokens for token in old_brand_tokens))
-        brand_score = 10 if brand_match else 0
-        menu_score = similarity * 30
-        if delivery_fee is None:
-            fee_score = 0
-        elif delivery_fee <= 1000:
-            fee_score = 20
-        elif delivery_fee <= 2000:
-            fee_score = 16
-        elif delivery_fee <= 3000:
-            fee_score = 12
-        elif delivery_fee <= 4000:
-            fee_score = 8
-        elif delivery_fee <= 5000:
-            fee_score = 4
-        else:
-            fee_score = 0
+        brand_match = bool(old_brand and new_brand and (old_brand == new_brand or any(token in new_brand_tokens for token in old_brand_tokens)))
+        brand_score = 12 if brand_match else 0
+        genre_match = bool(expected_terms and any(term in store_name for term in expected_terms))
+        genre_score = 25 if genre_match else 0
+        menu_score = similarity * 35 + (15 if menu_match else 0)
+
+        # 10. 리뷰 점수
         if review_count >= 1000:
-            review_score = 40
+            review_score = 6
         elif review_count >= 500:
-            review_score = 32
+            review_score = 5
         elif review_count >= 200:
-            review_score = 24
-        elif review_count >= 100:
-            review_score = 16
-        elif review_count >= 50:
-            review_score = 8
-        elif review_count > 0:
             review_score = 4
+        elif review_count >= 100:
+            review_score = 3
+        elif review_count >= 50:
+            review_score = 2
+        elif review_count > 0:
+            review_score = 1
         else:
             review_score = 0
-        total_score = round(brand_score + menu_score + fee_score + review_score, 1)
+
+        total_score = round(brand_score + genre_score + menu_score + min_score + fee_score + review_score, 1)
         candidates.append({"store": store_name,
                            "menu": menu_name,
                            "brand_score": brand_score,
+                           "genre_score": genre_score,
+                           "menu_score": round(menu_score, 1),
                            "menu_similarity": similarity,
+                           "menu_match": menu_match,
+                           "genre_match": genre_match,
+                           "min_order": min_order,
+                           "min_score": min_score,
+                           "min_difference": min_difference,
                            "delivery_fee": delivery_fee,
+                           "delivery_fees": candidate_fees,
+                           "fee_score": fee_score,
+                           "fee_comparisons": fee_comparisons,
                            "review_count": review_count,
+                           "is_preparing": is_preparing,
                            "score": total_score})
-    if sort_state == "SINGLE" and not candidates:
-        raw_name, (cx1, cy1, cx2, cy2) = single_cards[0]
-        store_name = clean_result_name(raw_name)
-        texts = []
-        values = []
-        for node in root.iter():
-            bounds = get_bounds(node)
-            if not bounds:
-                continue
-            x1, y1, x2, y2 = bounds
-            if cy1 <= y1 <= cy2 + 15 and x1 >= 180:
-                t = node.attrib.get("text", "").strip()
-                desc = node.attrib.get("content-desc", "").strip()
-                if t:
-                    texts.append((y1, t))
-                    values.append(t)
-                if desc:
-                    values.append(desc)
-        texts.sort()
-        menu_name = next((t for _, t in texts
-                          if not (t.startswith("최소주문") or t.startswith("배달팁")
-                                  or t in ("할인", "픽업가능")
-                                  or re.fullmatch(r"[\d.,()]+", t))), "")
-        review_count = 0
-        for value in values:
-            m = re.fullmatch(r"([\d,]+)개", value)
-            if m:
-                review_count = int(m.group(1).replace(",", ""))
-                break
-        fee_match = next((re.search(r"배달팁\s*([\d,]+)원", v) for v in values if re.search(r"배달팁\s*([\d,]+)원", v)), None)
-        delivery_fee = (int(fee_match.group(1).replace(",", "")) if fee_match and "할인" not in " ".join(values) else None)
-        similarity = SequenceMatcher(None, old_menu.replace(" ", "").lower(),
-                                     menu_name.replace(" ", "").lower()).ratio()
-        old_brand = brand_name(old_store)
-        new_brand = brand_name(store_name)
-        old_tokens = [t for t in re.findall(r"[가-힣a-z0-9]+", old_brand) if len(t) >= 3]
-        new_tokens = re.findall(r"[가-힣a-z0-9]+", new_brand)
-        brand_match = old_brand == new_brand or any(t in new_tokens for t in old_tokens)
-        brand_score = 10 if brand_match else 0
-        menu_score = similarity * 30
-        fee_score = (0 if delivery_fee is None else
-                     20 if delivery_fee <= 1000 else 16 if delivery_fee <= 2000 else
-                     12 if delivery_fee <= 3000 else 8 if delivery_fee <= 4000 else
-                     4 if delivery_fee <= 5000 else 0)
-        review_score = (40 if review_count >= 1000 else 32 if review_count >= 500 else
-                        24 if review_count >= 200 else 16 if review_count >= 100 else
-                        8 if review_count >= 50 else 4 if review_count > 0 else 0)
-        candidates.append({"store": store_name, "menu": menu_name,
-                           "brand_score": brand_score, "menu_similarity": similarity,
-                           "delivery_fee": delivery_fee, "review_count": review_count,
-                           "is_preparing": "준비중" in raw_name,
-                           "score": round(brand_score + menu_score + fee_score + review_score, 1)})
 
-    # 8. 추천
+    # 11. 점수순 출력
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    print("\n===== 신규 대상처 후보 =====")
+    print("\n===== 신규 대상처 후보 (기본순 상위 5개 평가) =====")
     for i, item in enumerate(candidates, 1):
-        print(f'\n{i}위: {item["store"]}')
+        print(f'{i}위: {item["store"]}')
         print("메뉴:", item["menu"])
-        print("상호점수:", item["brand_score"])
+        print("브랜드점수:", item["brand_score"])
+        print("업종점수:", item["genre_score"])
+        print("메뉴점수:", item["menu_score"])
         print("메뉴 유사도:", f'{item["menu_similarity"] * 100:.1f}%')
+        print("최소주문금액:", item["min_order"])
+        print("최소주문금액 유사점수:", item["min_score"])
+        print("최소주문금액 차이:", item["min_difference"])
         print("배달비:", item["delivery_fee"])
+        print("배달비 유사점수:", item["fee_score"])
+        for comparison in item["fee_comparisons"]:
+            print(f'  {comparison["type"]}: 전월 {comparison["old_fee"]}원 / 후보 {comparison["new_fee"]}원 / 차이 {comparison["difference"]}원 / {comparison["score"]}점')
+        if not item["fee_comparisons"]:
+            print("  최저 배달비 비교 불가")
         print("리뷰수:", item["review_count"])
+        print("준비중:", item["is_preparing"])
         print("총점:", item["score"])
-    food_terms = ("족발", "보쌈", "파스타", "필라프", "초밥", "쌀국수", "칼국수",
-                  "짬뽕", "김밥", "피자", "치킨", "마라탕", "떡볶이", "햄버거",
-                  "샐러드", "돈가스", "우동", "회", "커피")
-    reference = " ".join([old_store, str(store.get("item") or ""), old_menu])
-    expected_terms = [term for term in food_terms if term in reference]
+
+    # 12. 자동추천 가능 후보 선별
     bakery_terms = ("파리바게뜨", "파리바게트", "뚜레쥬르", "베이커리", "제과점", "빵집")
+    reference = " ".join([old_store, str(store.get("category") or ""), str(store.get("item") or ""), old_menu])
     recommendable = []
     for item in candidates:
-        if item.get("is_preparing"):
+        if "양식" in reference and any(word in item["store"] for word in bakery_terms):
             continue
-        name = item["store"]
-        same_genre = bool(expected_terms and any(term in name for term in expected_terms))
-        if "양식" in reference and any(word in name for word in bakery_terms):
-            continue
-        if item["brand_score"] > 0 or same_genre:
+        genre_ok = item["genre_match"] and (item["menu_match"] or item["menu_similarity"] >= 0.25)
+        brand_ok = item["brand_score"] > 0 and (item["menu_match"] or item["menu_similarity"] >= 0.35)
+        menu_only_ok = not expected_terms and item["menu_match"] and item["menu_similarity"] >= 0.65
+        if genre_ok or brand_ok or menu_only_ok:
             recommendable.append(item)
+
     recommendation = recommendable[0] if recommendable else None
     if recommendation:
-        print("\n★ 최종 추천:",
-              recommendation["store"],
-              "|",
-              recommendation["score"],
-              "점")
-        return {"status": "REPLACEMENT_CANDIDATES",
-                "candidates": candidates,
-                "recommendation": recommendation,
-                "order_sorted": sort_state != "SINGLE"}
-    print("\n★ 자동 추천 가능한 같은 업종 대상처 없음 → 사람 확인")
+        print("\n★ 최종 추천:", recommendation["store"], "|", recommendation["score"], "점")
+        return {"status": "REPLACEMENT_CANDIDATES", "candidates": candidates, "recommendation": recommendation, "order_sorted": False}
+    print("\n★ 자동 추천 가능한 대상처 없음 → 사람확인")
     return {"status": "REPLACEMENT_REVIEW" if candidates else "NO_REPLACEMENT_CANDIDATE",
-            "reason": "대체 대상처 업종·영업상태 확인 필요" if candidates else "대체 대상처 없음",
-            "candidates": candidates,
-            "recommendation": None,
-            "order_sorted": sort_state != "SINGLE"}
+            "reason": "적합한 대상처 확인 필요" if candidates else "대체 대상처 없음",
+            "candidates": candidates, "recommendation": None, "order_sorted": False}
 
 
 def money(value):
@@ -1691,7 +1685,7 @@ def survey_one(store, ws):
                     "store": old_store,
                     "reason": "신규 대상처 탐색 전 첫 화면 복귀 실패",
                     "candidates": []}
-        replacement_result = find_replacement_candidates(store)
+        replacement_result = find_replacement_candidates(store, ws)
         recommendation = replacement_result.get("recommendation")
         if recommendation is None:
             print("신규 대상처 추천 실패")
@@ -1833,7 +1827,7 @@ def survey_one(store, ws):
             print("★ 대체 추천:", menu_recommendation["menu"], "| 유사도:", f'{menu_recommendation["similarity"] * 100:.1f}%')
         else:
             print("★ 대체 추천 없음")
-        if menu_recommendation and menu_recommendation["similarity"] >= 0.80:
+        if menu_recommendation and menu_recommendation["similarity"] >= 0.50:
             menu_auto_match = True
             menu_auto_name = menu_recommendation["menu"]
             menu_auto_similarity = menu_recommendation["similarity"]
@@ -1894,8 +1888,7 @@ def survey_one(store, ws):
 @_debug_exception("지역조사_예외")
 def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_total=None):
     if SURVEY_REGION not in region_groups:
-        raise ValueError(f"조사할 수 없는 지역입니다: {SURVEY_REGION}\n"
-                         f"가능 지역: {sorted(region_groups.keys())}")
+        raise ValueError(f"조사할 수 없는 지역입니다: {SURVEY_REGION}\n가능 지역: {sorted(region_groups.keys())}")
     region_addresses = region_groups[SURVEY_REGION]
     region_address_total = len(region_addresses)
     region_total = sum(len(stores) for stores in region_addresses.values())
@@ -1908,58 +1901,82 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
     auto_passed = []
     replacement_queue = []
     survey_records = []
+    incomplete_addresses = set()
+
     if show_header:
         print("\n==============================")
         print("조사 지역:", SURVEY_REGION)
         print("주소지:", region_address_total, "개")
         print("조사 대상:", region_total, "개")
         print("==============================")
+
     for address_index, (address, stores) in enumerate(region_addresses.items(), 1):
         print("\n\n################################")
         print(f"[주소 {address_index}/{region_address_total}]", address)
         print("대상처:", len(stores), "개")
         print("################################")
 
-        # 1. 주소 설정
-        if not go_home():
-            print("첫 화면 복귀 실패:", address)
+        # 1. 홈 복귀 및 조사 주소 설정
+        def restore_address():
+            for attempt in range(2):
+                print(f"홈 복귀 및 주소 설정 시도: {attempt + 1}/2")
+                try:
+                    if not go_home():
+                        print("홈 복귀 실패 → 재시도")
+                        continue
+                    if set_address(address):
+                        return True
+                    print("주소 설정 실패 → 재시도")
+                except Exception as e:
+                    print("홈 복귀/주소 설정 오류:", type(e).__name__, str(e))
+            return False
+
+        if not restore_address():
+            print("주소 복구 최종 실패 → 해당 주소 미완료, 다음 주소 진행")
+            incomplete_addresses.add(address)
             for store in stores:
-                processed += 1
-                failed += 1
-                review_needed.append({"row": store["row"], "store": store["store"], "reason": "주소 설정 전 첫 화면 복귀 실패"})
-            overall_processed = overall_offset + processed
-            progress_pct = overall_processed / overall_total * 100 if overall_total else 0
-            print(f"[전체 {overall_processed}/{overall_total} | {progress_pct:.1f}%] 지역 {SURVEY_REGION} {processed}/{region_total} | 주소 {address_index}/{region_address_total} | 성공 {success} | 확인/실패 {failed}")
-            continue
-        if not set_address(address):
-            print("주소 설정 실패:", address)
-            for store in stores:
-                processed += 1
-                failed += 1
-                review_needed.append({"row": store["row"], "store": store["store"], "reason": "조사 주소 설정 실패"})
-            overall_processed = overall_offset + processed
-            progress_pct = overall_processed / overall_total * 100 if overall_total else 0
-            print(f"[전체 {overall_processed}/{overall_total} | {progress_pct:.1f}%] 지역 {SURVEY_REGION} {processed}/{region_total} | 주소 {address_index}/{region_address_total} | 성공 {success} | 확인/실패 {failed}")
+                review_needed.append({"row": store["row"], "store": store["store"], "reason": "주소 설정 실패 - 미조사"})
             continue
 
         # 2. 대상처 순차 조사
         previous_result = None
         for i, store in enumerate(stores):
             if i > 0:
-                if previous_result is not None and previous_result.get("status") == "FOUND":
-                    d.press("back")
-                    search = d.xpath('//*[@clickable="true" and (contains(@text,"검색") or contains(@content-desc,"검색"))]')
-                    if not search.wait(timeout=2):
-                        print("검색창 확인 실패 → 기존 홈 복귀")
-                        if not go_home():
-                            print("첫 화면 복귀 실패")
-                            break
+                need_home = previous_result is None or previous_result.get("status") != "FOUND"
+
+                if not need_home:
+                    try:
+                        d.press("back")
+                        search = d.xpath('//*[@clickable="true" and (contains(@text,"검색") or contains(@content-desc,"검색"))]')
+                        if not search.wait(timeout=2):
+                            print("검색창 확인 실패 → 홈 복귀")
+                            need_home = True
+                    except Exception as e:
+                        print("검색창 복귀 오류:", type(e).__name__, str(e))
+                        need_home = True
                 else:
-                    print("직전 조사 미진입/보류 → back 생략, 홈에서 재검색")
-                    if not go_home():
-                        print("첫 화면 복귀 실패")
-                        break
-            result = survey_one(store, ws)
+                    print("직전 조사 미진입/보류 → 홈에서 재검색")
+
+                if need_home and not restore_address():
+                    print("화면 복구 최종 실패 → 남은 대상처 미조사, 다음 주소 진행")
+                    incomplete_addresses.add(address)
+                    for pending_store in stores[i:]:
+                        review_needed.append({"row": pending_store["row"], "store": pending_store["store"], "reason": "화면 복구 실패 - 미조사"})
+                    break
+
+            try:
+                result = survey_one(store, ws)
+                if result is None:
+                    raise RuntimeError("조사 결과 없음")
+            except Exception as e:
+                print("개별 대상처 조사 오류:", type(e).__name__, str(e))
+                result = {"status": "TECHNICAL_FAIL",
+                          "review": True,
+                          "row": store["row"],
+                          "store": store["store"],
+                          "reason": f"조사 오류: {type(e).__name__}: {e}",
+                          "candidates": []}
+
             previous_result = result
             write_review_note(ws, store["row"], result)
             survey_records.append({
@@ -1972,33 +1989,38 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
                 "result": result,
                 "progress": round((overall_offset + processed + 1) / overall_total * 100, 1)})
             processed += 1
-            if result is not None:
-                if result.get("store_name_typo"):
-                    auto_passed.append({"row": store["row"],
-                                        "store": store["store"],
-                                        "reason": "대상처명 표기 차이 자동통과",
-                                        "old_store_name": result.get("store_name_excel"),
-                                        "new_store_name": result.get("store_name_baemin")})
-                if result.get("menu_auto_match"):
-                    auto_passed.append({"row": store["row"],
-                                        "store": store["store"],
-                                        "reason": "메뉴명 표기 차이 자동통과",
-                                        "old_menu_name": store["menu"],
-                                        "new_menu_name": result.get("menu_auto_name"),
-                                        "menu_auto_similarity": result.get("menu_auto_similarity", 0.0)})
-                if result.get("address_auto_match"):
-                    auto_passed.append({"row": store["row"],
-                                        "store": store["store"],
-                                        "reason": "주소 표기 차이 자동통과",
-                                        "old_address_text": result.get("old_address"),
-                                        "new_address_text": result.get("new_address"),
-                                        "address_auto_similarity": result.get("address_similarity", 0.0)})
+
+            if result.get("store_name_typo"):
+                auto_passed.append({"row": store["row"],
+                                    "store": store["store"],
+                                    "reason": "대상처명 표기 차이 자동통과",
+                                    "old_store_name": result.get("store_name_excel"),
+                                    "new_store_name": result.get("store_name_baemin")})
+            if result.get("menu_auto_match"):
+                auto_passed.append({"row": store["row"],
+                                    "store": store["store"],
+                                    "reason": "메뉴명 표기 차이 자동통과",
+                                    "old_menu_name": store["menu"],
+                                    "new_menu_name": result.get("menu_auto_name"),
+                                    "menu_auto_similarity": result.get("menu_auto_similarity", 0.0)})
+            if result.get("address_auto_match"):
+                auto_passed.append({"row": store["row"],
+                                    "store": store["store"],
+                                    "reason": "주소 표기 차이 자동통과",
+                                    "old_address_text": result.get("old_address"),
+                                    "new_address_text": result.get("new_address"),
+                                    "address_auto_similarity": result.get("address_similarity", 0.0)})
 
             # 3. 조사 결과 판정
-            if result is None:
+            if result.get("status") == "TECHNICAL_FAIL":
                 failed += 1
-                review_needed.append({"row": store["row"], "store": store["store"], "reason": "기술적 조사 실패"})
-                print("조사 실패:", store["store"])
+                incomplete_addresses.add(address)
+                review_needed.append({"row": store["row"],
+                                      "store": store["store"],
+                                      "reason": result.get("reason", "기술적 조사 실패"),
+                                      "candidates": result.get("candidates", [])})
+                print("기술 오류 → 대상처 보류, 다음 대상처 진행:", store["store"])
+
             elif result.get("status") == "REPLACEMENT_NEEDED":
                 failed += 1
                 replacement_queue.append({"row": store["row"],
@@ -2007,12 +2029,14 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
                                           "item": store["item"],
                                           "old_menu": store["menu"]})
                 print("신규 대상처 탐색 필요:", store["store"])
+
             elif result.get("review"):
                 failed += 1
                 review_needed.append({"row": store["row"],
                                       "store": store["store"],
-                                      "reason": result["reason"],
+                                      "reason": result.get("reason", "사람 확인 필요"),
                                       "candidates": result.get("candidates", [])})
+
             else:
                 needs_review = False
                 if result.get("target_changed"):
@@ -2055,12 +2079,14 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
                     failed += 1
                 else:
                     success += 1
+
             overall_processed = overall_offset + processed
             progress_pct = overall_processed / overall_total * 100 if overall_total else 0
             print(f"[전체 {overall_processed}/{overall_total} | {progress_pct:.1f}%] 지역 {SURVEY_REGION} {processed}/{region_total} | 주소 {address_index}/{region_address_total} | 성공 {success} | 확인/실패 {failed}")
 
     # 4. 지역 조사 종료
     auto_passed_rows = len({item["row"] for item in auto_passed})
+    incomplete_list = [address for address in region_addresses if address in incomplete_addresses]
     print("\n==============================")
     print("지역 조사 종료")
     print("==============================")
@@ -2070,6 +2096,7 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
     print("처리:", processed)
     print("성공:", success)
     print("사람 확인/실패:", failed)
+    print("미완료 주소:", len(incomplete_list))
     print("------------------------------")
     print("자동통과:", auto_passed_rows)
     return {"region": SURVEY_REGION,
@@ -2080,7 +2107,8 @@ def survey_region(SURVEY_REGION, show_header=True, overall_offset=0, overall_tot
             "review_needed": review_needed,
             "auto_passed": auto_passed,
             "replacement_queue": replacement_queue,
-            "records":survey_records}
+            "incomplete_addresses": incomplete_list,
+            "records": survey_records}
 
 
 def format_candidates(candidates):
@@ -2257,7 +2285,7 @@ def append_log_to_sheet(book=None,records=None):
         if result.get("address_auto_match"):
             auto.append("주소 표기")
         min_order = delivery.get("min_order")
-        candidates = replacement.get("candidates") or []
+        candidates = replacement.get("candidates") or result.get("candidates") or []
         notes = result.get("notes") or ""
         if isinstance(notes, list):
             notes = ", ".join(notes)
