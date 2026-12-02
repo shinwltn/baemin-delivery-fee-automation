@@ -25,7 +25,7 @@ from html import escape
 import streamlit as st
 from streamlit.components.v1 import html as component_html
 from openpyxl import load_workbook
-from baemin_survey import run_survey, create_monthly_file
+from baemin_survey import run_survey
 
 BASE = Path(__file__).resolve().parent
 
@@ -1028,7 +1028,7 @@ def render_settings(running: bool) -> None:
                 with month_col: month=st.selectbox('조사 월',list(range(1,13)),index=datetime.now().month-1,format_func=lambda m:f'{m}월',disabled=running)
                 year=int(year)
                 previous_year,previous_month=(year-1,12) if month==1 else (year,month-1)
-                st.caption(f'전월 {previous_year}.{previous_month}월 → 당월 {year}.{month}월 (결과는 두 달만 표시)')
+                st.caption(f'전월 {previous_year}.{previous_month}월 → 당월 {year}.{month}월 (실제 결과는 원본 연간 조사표 형식을 그대로 보존)')
 
                 mode=st.selectbox('조사 범위',['지역','행','대상처','주소','여러지역','조합','전체'],disabled=running)
                 if mode=='지역': raw_target=st.selectbox('조사 지역',REGIONS,index=9,disabled=running)
@@ -1148,24 +1148,7 @@ def render_settings(running: bool) -> None:
         p1.metric("선택한 대상처", f"{preview['selected_total']:,}개")
         p2.metric("조사 월", f"{preview['year']}.{preview['month']}월")
         st.dataframe(preview["rows"], hide_index=True, width="stretch", height=310)
-        st.caption("원본의 5행을 기준으로 전월값만 가져와 사용자 양식(M:R 전월, S:X 당월, Y:AD 변동·검토)으로 저장합니다.")
-        if start_type == '새 조사 시작':
-            if st.button('전월·당월 빈 조사표 확인 (실조사 없이 생성)', key='monthly_preview_make'):
-                try:
-                    from tempfile import TemporaryDirectory
-                    with TemporaryDirectory() as directory:
-                        temporary = Path(directory) / '전월당월_미리보기.xlsx'
-                        create_monthly_file(preview['input_file'], temporary, preview['year'], preview['month'])
-                        st.session_state['monthly_preview_file'] = {
-                            'signature': signature, 'data': temporary.read_bytes()}
-                except Exception as exc:
-                    st.error(f'조사표 생성 실패: {exc}')
-            generated = st.session_state.get('monthly_preview_file')
-            if generated and generated.get('signature') == signature:
-                st.download_button('전월·당월 조사표 다운로드', data=generated['data'],
-                    file_name=f"{datetime.now().year}.{datetime.now().month:02d}.{datetime.now().day:02d}. 외식배달비조사(조사표).xlsx",
-                    mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                    key='monthly_preview_download')
+        st.caption("실제 조사 결과는 연간 원본 조사표의 이전 월 자료와 서식을 유지합니다. 12월 결과는 오른쪽에 추가됩니다.")
 
         if start_type == "기존 작업 이어하기":
             survey = preview["resume_survey"]
