@@ -3128,35 +3128,50 @@ from openpyxl import load_workbook
 
 # 원격 배포용 빈 양식만 사용한다. 실제 조사자료는 업로드된 source에서 가져온다.
 # 파일을 컴퓨터에 내려받아 저장하지 않고 메모리에서 직접 Excel로 읽는다.
+# 본문과 서식이 검증된 공개 템플릿 버전을 커밋으로 고정한다.
+# main 브랜치를 직접 읽으면 GitHub CDN의 과거 파일이 반환될 수 있다.
+REMOTE_TEMPLATE_COMMIT = '8913fed5ccfcf4f4f2a0f9687e9031b73fd66a5e'
 REMOTE_TEMPLATE_URL = (
     'https://raw.githubusercontent.com/shinwltn/'
-    'baemin-delivery-fee-automation/main/survey_template.xlsx'
+    'baemin-delivery-fee-automation/' + REMOTE_TEMPLATE_COMMIT + '/survey_template.xlsx'
 )
 REMOTE_TEMPLATE_SHA256 = '55347147dd5bade6ea41459d3bb621c22e0870833780ef1f7788134adc0b389f'
 
 
 def load_remote_survey_template():
-    """GitHub의 개인정보 없는 서식 파일을 메모리로 읽고 무결성을 확인한다."""
+    """검증된 GitHub 커밋의 빈 서식을 메모리에서 읽는다. 로컬 xlsx는 필요 없다."""
     from urllib.request import Request, urlopen
-    from urllib.error import URLError
-    request = Request(REMOTE_TEMPLATE_URL, headers={'User-Agent': 'BaeminSurvey/1.0'})
-    try:
-        with urlopen(request, timeout=20) as response:
-            data = response.read(10 * 1024 * 1024 + 1)
-    except (URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(
-            'GitHub에서 빈 서식 템플릿을 읽지 못했습니다. 인터넷 연결 및 '
-            'GitHub main 브랜치의 survey_template.xlsx 존재 여부를 확인하세요. '
-            '기존 조사 결과는 변경하지 않았습니다.'
-        ) from exc
-    if len(data) > 10 * 1024 * 1024:
-        raise ValueError('원격 템플릿이 예상 크기를 초과합니다. 기존 결과는 변경하지 않았습니다.')
-    if hashlib.sha256(data).hexdigest() != REMOTE_TEMPLATE_SHA256:
-        raise ValueError(
-            'GitHub의 템플릿이 검증한 원본서식·개인정보제거 버전과 다릅니다. '
-            '임의의 다른 템플릿으로 결과를 만들지 않습니다.'
-        )
-    return load_workbook(io.BytesIO(data))
+
+    # 같은 파일이어도 CDN 캐시가 다를 수 있어 별도 URL로 1회 재확인한다.
+    urls = (
+        REMOTE_TEMPLATE_URL,
+        REMOTE_TEMPLATE_URL + '?verified=' + REMOTE_TEMPLATE_SHA256[:16],
+    )
+    failures = []
+    for attempt, url in enumerate(urls, 1):
+        request = Request(url, headers={
+            'User-Agent': 'BaeminSurvey/1.0',
+            'Cache-Control': 'no-cache',
+        })
+        try:
+            with urlopen(request, timeout=20) as response:
+                data = response.read(10 * 1024 * 1024 + 1)
+        except (OSError, TimeoutError) as exc:
+            failures.append(f'{attempt}차 접속 실패: {type(exc).__name__}: {exc}')
+            continue
+        if len(data) > 10 * 1024 * 1024:
+            failures.append(f'{attempt}차 크기 초과: {len(data)}바이트')
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != REMOTE_TEMPLATE_SHA256:
+            failures.append(f'{attempt}차 파일 불일치: {len(data)}바이트, SHA-256={digest}')
+            continue
+        print(f'[서식 불러오기] 검증된 GitHub 커밋 사용 ({len(data):,}바이트)')
+        return load_workbook(io.BytesIO(data))
+
+    raise RuntimeError(
+        '검증된 GitHub 템플릿을 불러오지 못했습니다. '        '기존 조사 결과는 변경하지 않았습니다.\n' + '\n'.join(failures)
+    )
 
 
 MONTH_FIELDS = ('store_min', 'store_fee', 'saver_min', 'saver_fee', 'one_min', 'one_fee')
