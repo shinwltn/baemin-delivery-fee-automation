@@ -2624,13 +2624,13 @@ def _setup_data(month, file, output_file, new_survey, year=2026):
     OUTPUT_FILE = str(output_file)
     NEW_SURVEY = new_survey
     SHEET_NAME = "조사자료(rawdata)"
-    # 실제 조사는 전체 연간 원본 서식의 월 위치를 따라간다. 축약 미리보기 M:AD 고정 금지.
+    # 다운로드/실제 조사는 전월 M:R, 당월 S:X, 결과 Y:AD인 2개월 조사표를 사용한다.
     PREV_COLS = CURR_COLS = RESULT_COLS = None
     if Path(FILE).resolve() == Path(OUTPUT_FILE).resolve():
         raise ValueError("FILE과 OUTPUT_FILE은 서로 다른 파일이어야 합니다.")
     output_exists = Path(OUTPUT_FILE).exists()
     if output_exists and not NEW_SURVEY:
-        # 과거 버전의 축약 기본파일도 복구한다. 원본과 작업결과는 백업 후에만 교체.
+        # 구버전 연간 결과도 기존 조사기록을 지키면서 2개월 조사표로 전환.
         recover_and_restore_output(FILE, OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
     if NEW_SURVEY or not output_exists:
         if output_exists:
@@ -2646,26 +2646,30 @@ def _setup_data(month, file, output_file, new_survey, year=2026):
             copy2(OUTPUT_FILE, backup_path)
             print("기존 결과 파일 백업:", backup_path)
         if output_exists:
-            # 사용자가 초기화를 명시한 경우만 별도 백업 후 원본 연간 양식 완성본으로 교체한다.
+            # 초기화를 명시한 경우만 별도 백업 후 전월/당월 양식으로 교체.
             temp_output = Path(OUTPUT_FILE).with_name(
                 Path(OUTPUT_FILE).stem + "_new_" + datetime.now().strftime("%Y%m%d%H%M%S%f") + ".xlsx"
             )
             try:
-                create_yearly_file(FILE, temp_output, SURVEY_YEAR, SURVEY_MONTH)
+                create_monthly_file(FILE, temp_output, SURVEY_YEAR, SURVEY_MONTH)
                 os.replace(temp_output, OUTPUT_FILE)
             finally:
                 temp_output.unlink(missing_ok=True)
         else:
-            create_yearly_file(FILE, OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
+            create_monthly_file(FILE, OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
         wb = load_workbook(OUTPUT_FILE)
         NEW_SURVEY = False
-        print("원본 연간 조사표 보존 · 당월 조사 영역 생성:", OUTPUT_FILE)
+        print("전월·당월 조사표 생성 (M:R / S:X / Y:AD):", OUTPUT_FILE)
     else:
         validate_output(OUTPUT_FILE, SURVEY_YEAR, SURVEY_MONTH)
         wb = load_workbook(OUTPUT_FILE)
         print("기존 전월·당월 조사 이어하기 - 조사로그 유지:", OUTPUT_FILE)
     ws = wb[SHEET_NAME]
     PREV_COLS, CURR_COLS, RESULT_COLS = survey_columns(ws, SURVEY_YEAR, SURVEY_MONTH)
+    if (PREV_COLS['store_min'], CURR_COLS['store_min'], RESULT_COLS['change']) != ('M', 'S', 'Y') or _full_year_source(ws):
+        raise ValueError('결과 파일은 전월 M:R, 당월 S:X, 변동사항 Y:AD인 2개월 양식이어야 합니다.')
+    ws['B2'] = f'{SURVEY_YEAR}년 {SURVEY_MONTH}월 외식배달비 조사'
+    ws['Y5'] = f'{SURVEY_YEAR}.{SURVEY_MONTH}월 배달비 변동사항'
     print("조사월:", SURVEY_MONTH)
     print("전월 열:", PREV_COLS)
     print("당월 열:", CURR_COLS)
@@ -3042,7 +3046,7 @@ def run_survey(month, input_file, output_file, mode, target=None,
         raise ValueError("실제 결과 파일이 원본 Excel과 같습니다.")
     # 조사 월의 전월이 원본 5행에 없으면 시작 전에 중단한다.
     validate_source(input_path, year, month)
-    # 실제 결과는 업로드한 전체 연간 원본에서 직접 생성한다. survey_template.xlsx는 사용하지 않는다.
+    # 두 달 양식의 출력만 생성한다. 연간 입력이면 2개월 템플릿으로 변환한다.
     if result_path.exists() and not new_survey:
         validate_output(result_path, year, month)
     review_path = input_path if new_survey or not result_path.exists() else result_path
@@ -3122,7 +3126,39 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-TEMPLATE = Path(__file__).resolve().with_name('survey_template.xlsx')
+# 원격 배포용 빈 양식만 사용한다. 실제 조사자료는 업로드된 source에서 가져온다.
+# 파일을 컴퓨터에 내려받아 저장하지 않고 메모리에서 직접 Excel로 읽는다.
+REMOTE_TEMPLATE_URL = (
+    'https://raw.githubusercontent.com/shinwltn/'
+    'baemin-delivery-fee-automation/main/survey_template.xlsx'
+)
+REMOTE_TEMPLATE_SHA256 = '55347147dd5bade6ea41459d3bb621c22e0870833780ef1f7788134adc0b389f'
+
+
+def load_remote_survey_template():
+    """GitHub의 개인정보 없는 서식 파일을 메모리로 읽고 무결성을 확인한다."""
+    from urllib.request import Request, urlopen
+    from urllib.error import URLError
+    request = Request(REMOTE_TEMPLATE_URL, headers={'User-Agent': 'BaeminSurvey/1.0'})
+    try:
+        with urlopen(request, timeout=20) as response:
+            data = response.read(10 * 1024 * 1024 + 1)
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(
+            'GitHub에서 빈 서식 템플릿을 읽지 못했습니다. 인터넷 연결 및 '
+            'GitHub main 브랜치의 survey_template.xlsx 존재 여부를 확인하세요. '
+            '기존 조사 결과는 변경하지 않았습니다.'
+        ) from exc
+    if len(data) > 10 * 1024 * 1024:
+        raise ValueError('원격 템플릿이 예상 크기를 초과합니다. 기존 결과는 변경하지 않았습니다.')
+    if hashlib.sha256(data).hexdigest() != REMOTE_TEMPLATE_SHA256:
+        raise ValueError(
+            'GitHub의 템플릿이 검증한 원본서식·개인정보제거 버전과 다릅니다. '
+            '임의의 다른 템플릿으로 결과를 만들지 않습니다.'
+        )
+    return load_workbook(io.BytesIO(data))
+
+
 MONTH_FIELDS = ('store_min', 'store_fee', 'saver_min', 'saver_fee', 'one_min', 'one_fee')
 
 
@@ -3195,63 +3231,69 @@ def validate_output(path, year, month):
 
 
 def create_monthly_file(source, output, year, month):
-    """사용자 템플릿의 A:L, M:R(전월), S:X(당월), Y:AD(결과)를 보존."""
+    """출력은 반드시 A:AG 전월·당월 조사표(M:R, S:X, Y:AD)로 만든다.
+
+    입력이 이미 전월·당월 파일이면 그 파일 자체의 양식/서식을 복사한다.
+    입력이 옛 연간 조사표이면 프로젝트의 2개월 템플릿을 사용한다.
+    원본과 다른 기존 결과 파일은 절대 덮어쓰지 않는다.
+    """
     source, output = Path(source), Path(output)
-    prev_year, prev_month, start = validate_source(source, year, month)
-    if not TEMPLATE.is_file():
-        raise FileNotFoundError(f'프로젝트 폴더에 survey_template.xlsx가 없습니다: {TEMPLATE}')
-    if source.resolve() == output.resolve():
-        raise ValueError('원본과 결과 파일은 서로 다른 경로여야 합니다.')
-    if output.exists():
-        raise FileExistsError(f'기존 결과 파일을 덮어쓰지 않았습니다: {output}')
+    prev_year, prev_month, prev_start = validate_source(source, year, month)
+    if source.resolve() == output.resolve() or output.exists():
+        raise FileExistsError('원본이나 기존 결과 파일은 덮어쓰지 않습니다.')
     if not output.parent.is_dir():
         raise FileNotFoundError(f'결과 저장 폴더가 없습니다: {output.parent}')
+
     original = load_workbook(source, read_only=True, data_only=True)
-    result = load_workbook(TEMPLATE)
+    result = None
     temporary = output.with_name(f'{output.stem}.{uuid.uuid4().hex}.writing.xlsx')
     try:
         src = original['조사자료(rawdata)']
+        # 전월·당월 2개월 원본은 다른 연간 파일로 바꾸지 않는다.
+        direct_monthly = not _full_year_source(src) and prev_start == 13
+        if direct_monthly:
+            direct_monthly = month_start(src, year, month) == 19
+        if direct_monthly:
+            result = load_workbook(source)
+        else:
+            result = load_remote_survey_template()
         dst = result['조사자료(rawdata)']
-        # 새 조사표 제목은 Streamlit에서 선택한 조사 연월로 설정한다.
         dst['B2'] = f'{year}년 {month}월 외식배달비 조사'
         dst['M5'] = f'{prev_year}.{prev_month}월'
         dst['S5'] = f'{year}.{month}월'
         dst['Y5'] = f'{year}.{month}월 배달비 변동사항'
-        source_rows = src.iter_rows(min_row=8, max_col=max(12, start + 5), values_only=True)
-        template_last = dst.max_row
-        for row in range(8, max(src.max_row, template_last) + 1):
-            # read_only Excel은 cell()을 여러 번 조회하면 파일을 반복 탐색하므로 한 행씩 읽는다.
-            values = next(source_rows) if row <= src.max_row else ()
-            for col in range(1, 13):
-                dst.cell(row, col).value = values[col - 1] if col <= len(values) else None
-            for offset in range(6):
-                index = start + offset - 1
-                dst.cell(row, 13 + offset).value = values[index] if index < len(values) else None
-                target = dst.cell(row, 19 + offset)
-                target.value = None
-                font = copy(target.font)
-                font.color = 'FF000000'
-                target.font = font
-            for col in range(25, 31):
-                dst.cell(row, col).value = None
-        # 전월 템플릿의 배짱할인 목록만 초기화한다. AE19 제목과 AF열/서식은 유지.
-        # 이어하기에는 create_monthly_file을 재호출하지 않으므로 기존 결과가 지워지지 않는다.
-        for row in range(20, dst.max_row + 1):
-            for col in range(31,34):
-                dst.cell(row, col).value = None  # AE열~AG열 초기화
-        for name in ('조사로그', '자동조사진행'):
-            if name in result.sheetnames:
-                sheet = result[name]
-                if sheet.max_row > 1:
-                    sheet.delete_rows(2, sheet.max_row - 1)
+        if not direct_monthly:
+            # 연간 자료에서는 A:L과 정확한 전월 6열만 2개월 템플릿에 옮긴다.
+            src_rows = src.iter_rows(min_row=8, max_col=max(12, prev_start + 5), values_only=True)
+            for row in range(8, max(src.max_row, dst.max_row) + 1):
+                values = next(src_rows) if row <= src.max_row else ()
+                for col in range(1, 13):
+                    dst.cell(row, col).value = values[col - 1] if col <= len(values) else None
+                for offset in range(6):
+                    index = prev_start + offset - 1
+                    dst.cell(row, 13 + offset).value = values[index] if index < len(values) else None
+        # 새 조사 시작일 때에만 당월/변동사항을 초기화한다. 이어하기에는 호출하지 않는다.
+        for row in range(8, dst.max_row + 1):
+            for col in range(19, 31):
+                cell = dst.cell(row, col)
+                cell.value = None
+                if cell.font.color and cell.font.color.type == 'rgb' and \
+                        str(cell.font.color.rgb).upper().endswith('FF0000'):
+                    fresh_font = copy(cell.font)
+                    fresh_font.color = 'FF000000'
+                    cell.font = fresh_font
+        # 기존 입력에 들어 있는 지난달 로그는 덮어쓰지 않고 별도 시트에 보존.
+        for sheet_name in ('조사로그', '자동조사진행'):
+            if sheet_name in result.sheetnames:
+                _rename_historical_sheet(result, sheet_name, prev_year, prev_month)
         result.save(temporary)
-        # 생성 결과는 기존 파일이 존재하지 않을 때만 원자적으로 교체.
         if output.exists():
-            raise FileExistsError(f'저장 중 다른 작업이 만든 결과가 있습니다: {output}')
+            raise FileExistsError(f'저장 중 다른 결과 파일이 만들어졌습니다: {output}')
         os.replace(temporary, output)
     finally:
         original.close()
-        result.close()
+        if result is not None:
+            result.close()
         temporary.unlink(missing_ok=True)
     return output
 
@@ -3266,9 +3308,9 @@ def result_cols():
             'one_status': 'AB', 'notes': 'AC'}
 
 
-# --- 연간 원본 양식 보존 / 축약형 결과 안전 복구 ---
+# --- 전월·당월 열 인식 / 과거 연간 결과를 2개월 양식으로 안전 복구 ---
 def survey_columns(sheet, year, month):
-    """머리글로 전월·당월을 찾아서, 연간 원본의 기존 월 위치에 맞춰 열을 계산한다."""
+    """머리글에서 전월·당월을 찾아 열을 계산한다(구 연간 결과 읽기도 지원)."""
     py, pm = previous_period(year, month)
     prev_col = month_start(sheet, py, pm)
     curr_col = month_start(sheet, year, month)
@@ -3302,6 +3344,7 @@ def _rename_historical_sheet(book, sheet_name, year, month):
         name = f'{base}_{suffix}'
         suffix += 1
     src.title = name
+    src.sheet_state = 'hidden'  # 지난달 기록은 보존하되 결과 화면에 노출하지 않는다.
     new = book.create_sheet(sheet_name)
     if src.max_row >= 1:
         for col in range(1, src.max_column + 1):
@@ -3309,70 +3352,6 @@ def _rename_historical_sheet(book, sheet_name, year, month):
             b.value = a.value
             if a.has_style:
                 b._style = copy(a._style)
-
-
-def create_yearly_file(source, output, year, month):
-    """원본 A:기존 마지막 열을 보존하고 당월 조사와 변동사항만 오른쪽에 추가한다."""
-    source, output = Path(source), Path(output)
-    py, pm, _ = validate_source(source, year, month)
-    if source.resolve() == output.resolve() or output.exists():
-        raise FileExistsError('원본을 덮어쓰거나 기존 조사 결과를 초기화하지 않습니다.')
-    book = load_workbook(source)
-    try:
-        sheet = book['조사자료(rawdata)']
-        if not _full_year_source(sheet):
-            raise ValueError(
-                '현재 입력 원본은 전월·당월 2개월 축약형입니다. '
-                '1~11월 등 과거 자료가 모두 들어 있는 연간 원본 Excel을 선택해야 합니다. '
-                '축약 파일로 원래 연간 서식을 덮어쓰지 않았습니다.'
-            )
-        prev_start = month_start(sheet, py, pm)
-        try:
-            current_start = month_start(sheet, year, month)
-        except ValueError:
-            # 이전 월별 결과/보조표를 옮기거나 지우지 않고 오른쪽에 12월 영역을 추가한다.
-            current_start = sheet.max_column + 1
-            old_result = prev_start + 6
-            for offset in range(6):
-                a = sheet.column_dimensions[get_column_letter(prev_start + offset)]
-                b = sheet.column_dimensions[get_column_letter(current_start + offset)]
-                b.width = a.width
-                a = sheet.column_dimensions[get_column_letter(old_result + offset)]
-                b = sheet.column_dimensions[get_column_letter(current_start + 6 + offset)]
-                b.width = a.width
-            for row in range(5, sheet.max_row + 1):
-                for offset in range(6):
-                    for src_col, dst_col in ((prev_start + offset, current_start + offset),
-                                             (old_result + offset, current_start + 6 + offset)):
-                        sc, dc = sheet.cell(row, src_col), sheet.cell(row, dst_col)
-                        if sc.has_style:
-                            dc._style = copy(sc._style)
-                        if row <= 7:
-                            dc.value = sc.value
-                        else:
-                            dc.value = None
-                            # 전월 빨간 숫자 서식이 새 빈 월에 잘못 남지 않게 초기화.
-                            if dc.font.color and dc.font.color.type == 'rgb' and \
-                                    str(dc.font.color.rgb).upper().endswith('FF0000'):
-                                fresh_font = copy(dc.font)
-                                fresh_font.color = 'FF000000'
-                                dc.font = fresh_font
-            sheet.cell(5, current_start, f'{year}.{month}월')
-            sheet.cell(5, current_start + 6, f'{year}.{month}월 배달비 변동사항')
-            sheet.merge_cells(start_row=5, start_column=current_start, end_row=5, end_column=current_start + 5)
-            sheet.merge_cells(start_row=5, start_column=current_start + 6, end_row=5, end_column=current_start + 11)
-        _rename_historical_sheet(book, '조사로그', py, pm)
-        _rename_historical_sheet(book, '자동조사진행', py, pm)
-        temporary = output.with_name(output.stem + '_생성중_' + datetime.now().strftime('%Y%m%d%H%M%S%f') + '.xlsx')
-        try:
-            book.save(temporary)
-            os.replace(temporary, output)
-        except Exception:
-            # 실패한 파일은 복구를 위해 그대로 남기고, 성공하기 전 원본은 그대로 유지한다.
-            raise
-    finally:
-        book.close()
-    return output
 
 
 def _completed_checkpoint_count(path):
@@ -3389,7 +3368,7 @@ def _completed_checkpoint_count(path):
 
 
 def _copy_saved_sheet(source_sheet, target_sheet):
-    """현재 조사 로그/진행 시트의 내용을 기존 연간 기록과 섞지 않고 옮긴다."""
+    """현재월 조사 로그/진행 시트의 내용을 보존하여 옮긴다."""
     for row in source_sheet.iter_rows():
         for cell in row:
             target = target_sheet.cell(cell.row, cell.column)
@@ -3403,91 +3382,107 @@ def _copy_saved_sheet(source_sheet, target_sheet):
 
 
 def recover_and_restore_output(source, output, year, month):
-    """저장 실패한 413건 임시 파일을 우선 복구한 뒤 전체 연간 원본 형식으로 복원한다."""
-    output = Path(output)
+    """기존 12월 결과(연간/축약형/저장중)를 2개월 양식으로 안전 이전한다.
+
+    모든 조사값, 조사로그, 완료 주소지를 유지하고, 원래 결과는 백업한다.
+    """
+    source, output = Path(source), Path(output)
     checkpoint = output.with_name(output.stem + '_저장중.xlsx')
-    if not output.exists():
+    if not output.is_file():
         return
     current_count = _completed_checkpoint_count(output)
-    temp_count = _completed_checkpoint_count(checkpoint) if checkpoint.exists() else -1
-    selected = checkpoint if temp_count > current_count else output
-    # Legacy file: M5=전월, S5=당월, A:AD의 축약 구조.
+    temp_count = _completed_checkpoint_count(checkpoint) if checkpoint.is_file() else -1
+    use_checkpoint = (
+        checkpoint.is_file()
+        and (temp_count > current_count or
+             (temp_count == current_count and checkpoint.stat().st_mtime_ns > output.stat().st_mtime_ns))
+    )
+    selected = checkpoint if use_checkpoint else output
+
     sample = load_workbook(selected, read_only=True, data_only=True)
     try:
         sheet = sample['조사자료(rawdata)']
-        previous_year, previous_month = previous_period(year, month)
-        is_legacy = (sheet.max_column <= 35
-                     and str(sheet['M5'].value or '').strip() == f'{previous_year}.{previous_month}월'
-                     and str(sheet['S5'].value or '').strip() == f'{year}.{month}월')
+        py, pm = previous_period(year, month)
+        # 두 달이라도 Y5가 지난달이면, 제목은 항상 조사 당월로 교정한다.
+        is_monthly = (
+            not _full_year_source(sheet)
+            and month_start(sheet, py, pm) == 13
+            and month_start(sheet, year, month) == 19
+        )
     finally:
         sample.close()
-    if not is_legacy:
-        if selected == checkpoint:
-            backup = output.with_name(output.stem + '_저장실패전백업_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
-            copy2(output, backup)
-            try:
-                os.replace(checkpoint, output)
-            except PermissionError as exc:
-                raise PermissionError(f'Excel에서 {output} 파일을 닫은 후 이어하기를 실행하세요. 복구용 파일은 {checkpoint}에 있습니다.') from exc
-            print(f'저장 실패 복구: {temp_count}건 / 기존 {current_count}건 → {output}')
+
+    if is_monthly and not use_checkpoint:
+        # 이미 올바른 두 달 구성. Y5만 구버전인 경우에는 다음 저장 시 정정된다.
         return
-    source_book = load_workbook(source, read_only=True, data_only=True)
-    try:
-        if not _full_year_source(source_book['조사자료(rawdata)']):
-            raise ValueError('기존 조사 결과가 축약형이지만 저장된 입력 원본도 축약형입니다. 원래 연간 전체 조사표를 복구용으로 지정해야 합니다. 기존 결과는 그대로 보존했습니다.')
-    finally:
-        source_book.close()
-    restore_file = output.with_name(output.stem + '_원본양식복구대기_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
-    create_yearly_file(source, restore_file, year, month)
-    year_book = load_workbook(restore_file)
+    if is_monthly and use_checkpoint:
+        backup = output.with_name(output.stem + '_저장실패전백업_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
+        copy2(output, backup)
+        try:
+            os.replace(checkpoint, output)
+        except PermissionError as exc:
+            raise PermissionError(f'결과 Excel을 닫은 후 이어하기를 실행하세요. 임시 복구 파일: {checkpoint}') from exc
+        print(f'저장중 파일 복구: 완료 {temp_count}건 / 이전 {current_count}건; 백업: {backup}')
+        return
+
+    # 연간 출력은 과거 월을 덧붙이지 말고 사용자 지정 전월/당월 양식으로 축소한다.
+    staged = output.with_name(output.stem + '_전월당월변환대기_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
+    create_monthly_file(source, staged, year, month)
+    new_book = load_workbook(staged)
     saved_book = load_workbook(selected)
     try:
-        current = year_book['조사자료(rawdata)']
-        saved = saved_book['조사자료(rawdata)']
-        _, current_cols, result_cols_map = survey_columns(current, year, month)
-        curr_start = column_index_from_string(current_cols['store_min'])
-        result_start = column_index_from_string(result_cols_map['change'])
-        # 전체 745개 대상처가 같은 순서인지 전수 확인해 오염된 복사를 방지한다.
-        if current.max_row != saved.max_row:
-            raise ValueError('원본과 축약 조사표의 대상 행 수가 달라 자동 복구하지 않았습니다.')
-        for row in range(8, current.max_row + 1):
-            for col in (8, 9, 12):
-                if str(current.cell(row, col).value or '') != str(saved.cell(row, col).value or ''):
-                    raise ValueError(f'{row}행의 조사주소·대상처·메뉴가 원본과 다릅니다. 자동 복구를 중단했습니다.')
-            # 조사 과정에서 갱신된 대표자명(J)·사업자주소(K)도 누락 없이 복원한다.
+        dst = new_book['조사자료(rawdata)']
+        old = saved_book['조사자료(rawdata)']
+        old_prev, old_curr, old_result = survey_columns(old, year, month)
+        old_prev_start = column_index_from_string(old_prev['store_min'])
+        old_curr_start = column_index_from_string(old_curr['store_min'])
+        old_result_start = column_index_from_string(old_result['change'])
+        if dst.max_row != old.max_row:
+            raise ValueError('변환 중 대상 행 수가 다릅니다. 원본 결과는 보존했습니다.')
+        for row in range(8, dst.max_row + 1):
+            for col in (6, 8, 9, 12):
+                if str(dst.cell(row, col).value or '') != str(old.cell(row, col).value or ''):
+                    raise ValueError(f'{row}행의 지역·조사주소·대상처·메뉴가 다릅니다. 자동 이전하지 않았습니다.')
+            for offset in range(6):
+                a = dst.cell(row, 13 + offset).value
+                b = old.cell(row, old_prev_start + offset).value
+                if a != b:
+                    raise ValueError(f'{row}행 전월 금액이 입력과 기존 결과에서 다릅니다. 이전 중단.')
+            # 기존 조사에서 갱신한 대표자명/사업자주소, 당월, 변동사항을 복원한다.
             for col in (10, 11):
-                source_cell = saved.cell(row, col)
-                target_cell = current.cell(row, col)
-                target_cell.value = source_cell.value
-                if source_cell.font.color and source_cell.font.color.type == 'rgb' and \
-                        str(source_cell.font.color.rgb).upper().endswith('FF0000'):
-                    target_cell.font = copy(source_cell.font)
-            for off in range(6):
-                src_cell = saved.cell(row, 19 + off)
-                dst_cell = current.cell(row, curr_start + off)
-                dst_cell.value = src_cell.value
-                if src_cell.font.color and src_cell.font.color.type == 'rgb' and \
-                        str(src_cell.font.color.rgb).upper().endswith('FF0000'):
-                    dst_cell.font = copy(src_cell.font)
-                current.cell(row, result_start + off).value = saved.cell(row, 25 + off).value
+                sc, dc = old.cell(row, col), dst.cell(row, col)
+                dc.value = sc.value
+                if sc.font.color and sc.font.color.type == 'rgb' and \
+                        str(sc.font.color.rgb).upper().endswith('FF0000'):
+                    dc.font = copy(sc.font)
+            for offset in range(6):
+                sc = old.cell(row, old_curr_start + offset)
+                dc = dst.cell(row, 19 + offset)
+                dc.value = sc.value
+                if sc.font.color and sc.font.color.type == 'rgb' and \
+                        str(sc.font.color.rgb).upper().endswith('FF0000'):
+                    dc.font = copy(sc.font)
+                dst.cell(row, 25 + offset).value = old.cell(row, old_result_start + offset).value
+        # 현재월 조사/완료기록. 기존 전월 기록은 별도 역사 시트로 남긴다.
         for name in ('조사로그', '자동조사진행'):
             if name in saved_book.sheetnames:
-                _copy_saved_sheet(saved_book[name], year_book[name])
-        year_book.save(restore_file)
+                _copy_saved_sheet(saved_book[name], new_book[name])
+        dst['B2'] = f'{year}년 {month}월 외식배달비 조사'
+        dst['Y5'] = f'{year}.{month}월 배달비 변동사항'
+        new_book.save(staged)
+    except Exception:
+        # 실패한 변환대기 파일은 손대지 않고 원래 파일/저장중 파일을 보존한다.
+        raise
     finally:
-        year_book.close()
+        new_book.close()
         saved_book.close()
-    # 원본 축약 파일은 반드시 별도 백업. 선택된 저장중 파일도 성공 전에는 삭제하지 않음.
-    backup = output.with_name(output.stem + '_축약형보존백업_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
+    backup = output.with_name(output.stem + '_연간양식보존백업_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.xlsx')
     copy2(output, backup)
     try:
-        os.replace(restore_file, output)
+        os.replace(staged, output)
     except PermissionError as exc:
-        raise PermissionError(
-            f'기존 결과 Excel을 닫아야 원본 연간 양식으로 복구할 수 있습니다. '
-            f'완성된 원본 양식 복구본: {restore_file}; 이전 결과 백업: {backup}'
-        ) from exc
-    print(f'원본 연간 양식 복구 완료: {temp_count if selected == checkpoint else current_count}건 / 기존 축약형 백업: {backup}')
+        raise PermissionError(f'결과 Excel을 닫고 재시도하세요. 변환대기: {staged}; 기존 백업: {backup}') from exc
+    print(f'2개월 조사표로 전환 완료: 전월 M:R / 당월 S:X / 결과 Y:AD; 조사기록 {max(current_count, temp_count)}건; 백업: {backup}')
 
 # --- 기존 baemin_debug.py 통합 (capture_failure 이름 충돌만 회피) ---
 """배민 조사 실패 진단: 오류당 화면 PNG, 필터 XML, 요약 JSON 3개만 저장.
