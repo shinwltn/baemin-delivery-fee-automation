@@ -267,8 +267,11 @@ def review_rows(file: Path) -> list[dict]:
         iterator = book["조사로그"].iter_rows(values_only=True)
         headers = next(iterator, ())
         rows = []
+        latest = {}
         for values in iterator:
             r = dict(zip(headers, values))
+            latest[(r.get("조사월"), r.get("엑셀행"))] = r
+        for r in latest.values():
             judgement = str(r.get("조사판정") or "")
             status = str(r.get("상태 코드") or "")
             if (any(t in judgement for t in ("확인", "실패", "미조사")) or "REVIEW" in status
@@ -386,9 +389,9 @@ def render_header(home: bool = True) -> None:
       .bm-mini-pin{{position:absolute;top:50%;left:var(--pin-x);transform:translate(-50%,-50%);width:24px;height:24px;background:#fff;border:3px solid #10b5ab;border-radius:50%;box-shadow:0 2px 7px #298f8840;z-index:2}}
       .bm-mini-img{{position:absolute;left:var(--pin-x);bottom:20px;transform:translateX(-50%);width:36px;height:36px;z-index:2}}
       .bm-mini-pct{{position:absolute;left:var(--pin-x);top:18px;transform:translateX(-50%);padding:3px 7px;background:#128f85;border-radius:6px;color:white;font-size:11px;font-weight:750;white-space:nowrap;z-index:2}}
-      @media(max-width:1250px){{
-    .st-key-bm_home_grid [data-testid="stHorizontalBlock"]{{flex-direction:column!important}}
-    .st-key-bm_home_grid [data-testid="stColumn"]{{min-width:0!important;width:100%!important;max-width:100%!important;flex:none!important}}
+      @media(max-width:900px){{
+    .st-key-bm_home_grid > div > [data-testid="stHorizontalBlock"]{{flex-direction:column!important}}
+    .st-key-bm_home_grid > div > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]{{min-width:0!important;width:100%!important;max-width:100%!important;flex:none!important}}
 }}
 @media(max-width:1050px){{
     .st-key-bm_settings_layout [data-testid="stHorizontalBlock"]{{flex-direction:column!important}}
@@ -499,7 +502,7 @@ def render_progress(total: int, processed: int, saved: int, progress: float, sta
     elif state in ('starting', 'running'):
         ticker_text = '🛵 다음 대상처를 차근차근 조사하고 있어요!'
     else:
-        ticker_text = '🩵 조사할 준비가 되면 Settings에서 시작해 주세요!'
+        ticker_text = '🩵 조사 조건을 선택하고 시작해 주세요!'
     ticker_html = escape(ticker_text)
 
     page = f"""<!doctype html><html lang="ko"><meta charset="UTF-8"><style>
@@ -690,13 +693,15 @@ def render_log_box(log_text: str, height: int=420, scroll_key: str='latest') -> 
     component_html(page,height=height,scrolling=False)
 
 
-def render_review_heading(count: int):
+def render_review_heading(count: int | None):
+    count_html = f'{count:,}<span style="font-size:15px">건</span>' if count is not None else "—"
+    caption = "자동으로 확정하지 않은 항목을 검토해 주세요." if count is not None else "조사 결과가 저장되면 표시됩니다."
     pic = art_img('log_analysis.webp', 'height:166px;width:auto;max-width:38%;object-fit:contain;object-position:right;', '분석중 배민')
     st.html(f"""
       <div class="bm-panel" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:7px;padding-bottom:7px;">
         <div><div class="bm-font" style="font-size:25px;color:#154c49">👀 사람 확인 대상</div>
-          <div style="font-size:29px;font-weight:800;color:#e17d53;margin-top:4px;">{count:,}<span style="font-size:15px">건</span></div>
-          <div class="bm-caption">자동으로 확정하지 않은 항목을 검토해 주세요.</div></div>
+          <div style="font-size:29px;font-weight:800;color:#e17d53;margin-top:4px;">{count_html}</div>
+          <div class="bm-caption">{caption}</div></div>
         {pic}
       </div>
     """)
@@ -726,7 +731,10 @@ def survey_result_path(job_dir: Path | None, survey: dict | None=None) -> Path |
     if not path_str:
         return None
     path = Path(path_str)
-    return path if path.is_file() else None
+    if path.is_file(): return path
+    record = survey if survey is not None else config if job_dir is not None else {}
+    base = Path(record.get("output_file") or "")
+    return base if base.is_file() else None
 
 
 @st.cache_data(show_spinner=False)
@@ -747,7 +755,7 @@ def cached_all_result_rows(file_name: str, modified_ns: int) -> list[dict]:
             if not any(value is not None for value in values):
                 continue
             result.append({str(col or f'열{i+1}'): value for i,(col,value) in enumerate(zip(columns,values))})
-        return result
+        return list({(r.get("조사월"),r.get("엑셀행")):r for r in result}.values())
     finally:
         book.close()
 
@@ -796,7 +804,7 @@ def render_stop_control(job_dir: Path | None,state: str):
 
 
 
-def render_home(job_dir: Path | None):
+def render_home(job_dir: Path | None, section: str):
     status=read_json(job_dir/'status.json') if job_dir else {}
     config=read_json(job_dir/'config.json') if job_dir else {}
     total,processed,pct=job_progress(status,config)
@@ -804,46 +812,42 @@ def render_home(job_dir: Path | None):
     result_file=survey_result_path(job_dir) if job_dir else None
 
     job_key=job_dir.name if job_dir else 'idle'
-    if st.session_state.get('bm_progress_sample_job') != job_key:
-        previous_pct=pct
+    if section == 'left':
+        if st.session_state.get('bm_progress_sample_job') != job_key:
+            previous_pct=pct
+        else:
+            previous_pct=st.session_state.get('bm_progress_sample_pct',pct)
+        st.session_state['bm_progress_sample_job']=job_key
+        st.session_state['bm_progress_sample_pct']=pct
+        store_name=(current_store_from_log(job_dir/'survey.log') if job_dir and state in ('running','starting') else None)
+
+    if section == 'left':
+        render_progress(total,processed,int(status.get('saved') or 0),pct/100,state,format_elapsed(status),status.get('started_at',''),status.get('ended_at',''),previous_pct=previous_pct,store_name=store_name)
+        render_stop_control(job_dir,state)
+        if not job_dir: st.caption('Settings에서 공통 설정을 저장한 뒤 Home에서 조사 범위를 선택하세요.')
+        if state=='failed': st.error('조사 오류가 발생했어요. 상세 로그를 확인해 주세요.')
+        if state=='interrupted': st.warning('조사가 중단됐어요. Home에서 기존 작업을 선택해 이어할 수 있어요.')
+        st.markdown('**실시간 조사 로그**')
+        log=tail_log(job_dir/'survey.log',max_lines=250,max_bytes=80000) if job_dir else '조사를 시작하면 실행 기록이 표시됩니다.'
+        render_log_box(log,height=440,scroll_key='home_'+job_key)
     else:
-        previous_pct=st.session_state.get('bm_progress_sample_pct',pct)
-    st.session_state['bm_progress_sample_job']=job_key
-    st.session_state['bm_progress_sample_pct']=pct
-    store_name=(current_store_from_log(job_dir/'survey.log') if job_dir and state in ('running','starting') else None)
-
-    with st.container(key='bm_home_grid'):
-        left,right=st.columns([1.7,1],gap='medium')
-        with left:
-            render_progress(total,processed,int(status.get('saved') or 0),pct/100,state,format_elapsed(status),status.get('started_at',''),status.get('ended_at',''),previous_pct=previous_pct,store_name=store_name)
-        with right:
-            review_count=0
-            if result_file:
-                try: review_count=len(cached_review_rows(str(result_file),result_file.stat().st_mtime_ns))
-                except Exception: pass
-            render_review_heading(review_count)
-            if st.button('사람 확인 상세',icon=':material/fact_check:',width='stretch',key='open_review_home'):
-                st.session_state['bm_nav_pending']='사람 확인'
-                st.rerun()
-            excel_ready=bool(result_file and state in ('completed','failed','interrupted'))
-            render_download_heading(ready=excel_ready)
-            st.download_button('Excel 결과 다운로드',data=result_file.read_bytes() if excel_ready else b'',file_name=result_file.name if excel_ready else 'result.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary',disabled=not excel_ready,icon=':material/download:',width='stretch',key='excel_home')
-
-    # B안: 안전 중단 및 최근 실행 로그를 두 열 아래에 전체 너비로 표시
-    render_stop_control(job_dir,state)
-    if not job_dir: st.caption('조사를 시작하려면 Settings에서 조사표와 조건을 선택하세요.')
-    if state=='failed': st.error('조사 오류가 발생했어요. 상세 로그를 확인해 주세요.')
-    if state=='interrupted': st.warning('조사가 중단됐어요. Settings에서 이어할 수 있어요.')
-
-    st.markdown('**최근 실행 로그**')
-    log=tail_log(job_dir/'survey.log',max_lines=250,max_bytes=80000) if job_dir else '조사를 시작하면 실행 기록이 표시됩니다.'
-    render_log_box(log,height=440,scroll_key='home_'+job_key)
+        excel_ready=bool(result_file and state in ('completed','failed','interrupted'))
+        render_download_heading(ready=excel_ready)
+        st.download_button('Excel 결과 다운로드',data=result_file.read_bytes() if excel_ready else b'',file_name=result_file.name if excel_ready else 'result.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary',disabled=not excel_ready,icon=':material/download:',width='stretch',key='excel_home')
+        review_count=None
+        if result_file:
+            try: review_count=len(cached_review_rows(str(result_file),result_file.stat().st_mtime_ns))
+            except Exception: pass
+        render_review_heading(review_count)
+        if st.button('사람 확인 상세',icon=':material/fact_check:',width='stretch',key='open_review_home',disabled=result_file is None):
+            st.session_state['bm_nav_pending']='사람 확인'
+            st.rerun()
 
 
 def render_review_page(job_dir: Path | None):
-    file, _ = choose_result_source(job_dir,'review')
+    file, source_id = choose_result_source(job_dir,'review')
     if file is None:
-        render_review_heading(0)
+        render_review_heading(None)
         st.info('아직 저장된 결과 Excel이 없어요. 조사 중이라면 다음 Excel 저장 이후 확인할 수 있어요.')
         return
     try:
@@ -866,6 +870,12 @@ def render_review_page(job_dir: Path | None):
         filtered.append({'유형':review_category(row),**row})
     st.caption(f'{len(filtered)} / {len(rows)}건 표시')
     st.dataframe(filtered,hide_index=True,height=365,width='stretch')
+    active,_ = active_job()
+    selected_rows = st.multiselect("재조사할 행", sorted({int(r['엑셀 행']) for r in filtered if r.get('엑셀 행') is not None}), key="bm_review_rows_"+source_id, disabled=active is not None)
+    if st.button("선택 행 재조사",disabled=not selected_rows or active is not None):
+        sid = read_json(job_dir/"config.json").get("survey_id") if job_dir and source_id==job_dir.name else source_id
+        st.session_state["bm_recheck"]=(sid, ", ".join(map(str,selected_rows)))
+        st.session_state["bm_nav_pending"]="Home"; st.rerun()
 
 
 def render_result_page(job_dir: Path | None):
@@ -989,241 +999,221 @@ def render_idle():
       <div class="bm-caption">왼쪽 메뉴에서 새 조사나 이어하기를 시작해 주세요.</div></div>{img}</section>""")
 
 
+COMMON_FILE = DATA_DIR / "common_settings.json"
+
 def render_settings(running: bool) -> None:
-    """Original upload, preview, resume, and start functions; layout only."""
-
-    active_dir, _ = active_job()
-    running = active_dir is not None
-
-    # st.form이 아닌 일반 위젯을 사용해야 '지역 → 행' 변경 시 입력창이 즉시 나타난다.
-    start_type = st.radio("조사 시작 방식", ["새 조사 시작", "기존 작업 이어하기"], horizontal=True, disabled=running)
-
-    incoming = None
-    hash_of_excel = None
-    selected_survey = None
-    month = None
-    mode = None
-    target = None
-    preview_clicked = False
-    source = None
-    blue_dir = r"C:\Program Files\BlueStacks_nxt"
-
-
-    if start_type == "새 조사 시작":
-        with st.container(key='bm_settings_layout'):
-            upload_col,conditions_col=st.columns([1,1.25],gap='medium')
-
-            with upload_col:
-                st.subheader('1. 원본 조사표')
-                uploaded=st.file_uploader('원본 Excel 업로드 (.xlsx)',type=['xlsx'],disabled=running)
-                if uploaded is not None:
-                    incoming=uploaded.getvalue()
-                    hash_of_excel=hashlib.sha256(incoming).hexdigest()
-                st.caption('결과는 작업별로 저장되며 기존 파일을 덮어쓰지 않습니다.')
-
-            with conditions_col:
-                st.subheader('2. 조사 조건')
-                year_col,month_col=st.columns(2)
-                with year_col: year=st.number_input('조사 연도',min_value=2020,max_value=2100,value=datetime.now().year,step=1,disabled=running)
-                with month_col: month=st.selectbox('조사 월',list(range(1,13)),index=datetime.now().month-1,format_func=lambda m:f'{m}월',disabled=running)
-                year=int(year)
-                previous_year,previous_month=(year-1,12) if month==1 else (year,month-1)
-                st.caption(f'전월 {previous_year}.{previous_month}월 → 당월 {year}.{month}월 (실제 결과는 원본 연간 조사표 형식을 그대로 보존)')
-
-                mode=st.selectbox('조사 범위',['지역','행','대상처','주소','여러지역','조합','전체'],disabled=running)
-                if mode=='지역': raw_target=st.selectbox('조사 지역',REGIONS,index=9,disabled=running)
-                elif mode=='행': raw_target=st.text_input('Excel 행 번호 (쉼표 구분)',value='8',disabled=running)
-                elif mode=='대상처': raw_target=st.text_input('대상처명 (정확하게)',disabled=running)
-                elif mode=='주소': raw_target=st.text_input('조사표 H열 주소',disabled=running)
-                elif mode=='여러지역': raw_target=st.multiselect('지역 여러 개',REGIONS,default=['대전','세종'],disabled=running)
-                elif mode=='조합': raw_target=st.multiselect('조사 조합',list(GROUPS),default=[1],format_func=lambda n:f'{n}조합 ({GROUPS[n]})',disabled=running)
-                else:
-                    raw_target=None
-                    st.warning('전체 조사는 745개 대상처 원본에서만 실행됩니다.')
-
-                with st.expander('고급 설정 · BlueStacks 경로'):
-                    blue_dir=st.text_input('BlueStacks 설치 폴더',value=blue_dir,disabled=running)
-
-        try: target=validated_target(mode,raw_target)
-        except ValueError: target=raw_target
-        signature=preview_signature('new',hash_of_excel,year,month,mode,target,blue_dir)
-        preview_clicked=st.button('조사 대상 미리보기',icon=':material/preview:',type='secondary',width='stretch',disabled=running)
-    else:
-        st.subheader("1. 저장된 작업 선택")
-        surveys = all_surveys()
-        if not surveys:
-            st.info("아직 이 버전에서 실행한 조사가 없습니다. 먼저 '새 조사 시작'으로 작업을 만들어 주세요.")
-            selected_survey = None
-        else:
-            ids = [r["survey_id"] for r in surveys]
-            chosen_id = st.selectbox("이어할 작업", ids,
-                                     format_func=lambda i: survey_label(next(r for r in surveys if r["survey_id"] == i)),
-                                     disabled=running)
-            selected_survey = next(r for r in surveys if r["survey_id"] == chosen_id)
-            st.caption(f"원본 조사표와 저장된 Excel을 그대로 재사용 · {selected_survey['month']}월 / {selected_survey['mode']}")
-            saved_file = Path(selected_survey["result_file"])
-            if saved_file.is_file() and not running:
-                st.download_button(
-                    "📥 기존 조사 결과 다운로드",
-                    data=saved_file.read_bytes(),
-                    file_name=saved_file.name,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    width="stretch",
-                )
-            if selected_survey["mode"] not in ("전체", "조합"):
-                st.warning("이 작업은 주소지별 자동 건너뛰기 기능이 없습니다. 다시 실행하면 선택된 업체를 재조사합니다.")
-            source = Path(selected_survey["input_file"])
-            month = selected_survey["month"]
-            year = selected_survey.get("year", 2026)
-            mode = selected_survey["mode"]
-            target = selected_survey["target"]
-            blue_dir = selected_survey["bluestacks_dir"]
-        signature = preview_signature("resume", selected_survey["survey_id"] if selected_survey else None)
-        preview_clicked = st.button("🔍 이어할 조사 미리보기", type="primary", width="stretch",
-                                    disabled=running or selected_survey is None)
-
-    if preview_clicked:
-        st.session_state.pop("preview", None)
+    common = read_json(COMMON_FILE)
+    st.subheader("공통 조사 설정")
+    uploaded = st.file_uploader("원본 Excel 업로드 (.xlsx)", type=["xlsx"], disabled=running)
+    if common.get("input_file"):
+        st.caption("현재 조사표: " + common.get("name", Path(common["input_file"]).name))
+    c1,c2 = st.columns(2)
+    with c1: year = st.number_input("조사 연도", 2020, 2100, int(common.get("year", datetime.now().year)), disabled=running)
+    with c2: month = st.selectbox("조사 월", list(range(1,13)), index=int(common.get("month", datetime.now().month))-1, disabled=running)
+    blue = st.text_input("BlueStacks 설치 폴더", value=common.get("bluestacks_dir", r"C:\Program Files\BlueStacks_nxt"), disabled=running)
+    if st.button("공통 설정 저장", type="primary", disabled=running):
         try:
-            if not (BASE / "streamlit_worker.py").is_file():
-                raise FileNotFoundError("streamlit_worker.py가 없습니다. app.py와 같은 폴더에 놓아주세요.")
-            if start_type == "새 조사 시작":
-                target = validated_target(mode, raw_target)
-                if incoming is None:
-                    raise ValueError("원본 Excel을 먼저 업로드해 주세요.")
-                if len(incoming) > 40 * 1024 * 1024:
-                    raise ValueError("Excel 업로드 크기는 최대 40MB입니다.")
-                source = DATA_DIR / f"preview_{hash_of_excel}.xlsx"
-                if not source.exists():
-                    source.write_bytes(incoming)
-                # 고유 임시 경로: preview_only=True는 파일을 생성하지 않음.
-                temporary_result = OUTPUT_DIR / f"preview_{uuid.uuid4().hex}.xlsx"
-                survey = None
-                output_file = temporary_result
+            if uploaded is not None:
+                data = uploaded.getvalue()
+                if len(data)>40*1024*1024: raise ValueError("Excel 최대 40MB")
+                source = DATA_DIR / (hashlib.sha256(data).hexdigest()+".xlsx")
+                if not source.exists(): source.write_bytes(data)
+                name = uploaded.name
             else:
-                if selected_survey is None:
-                    raise ValueError("이어할 작업을 선택해 주세요.")
-                if not source.is_file():
-                    raise FileNotFoundError("저장된 원본 조사표를 찾을 수 없습니다.")
-                survey = selected_survey
-                output_file = Path(survey["output_file"])
+                source = Path(common.get("input_file", "")); name = common.get("name", source.name)
+            if not source.is_file(): raise ValueError("원본 Excel을 먼저 업로드하세요.")
+            save_json(COMMON_FILE, dict(input_file=str(source), name=name, year=int(year), month=month, bluestacks_dir=blue))
+            st.session_state.pop("preview", None)
+            st.session_state["bm_nav_pending"]="Home"; st.rerun()
+        except Exception as exc: st.error(str(exc))
+    st.caption("조사 범위와 실행은 Home에서 변경합니다. 저장된 작업은 원본 설정과 별도로 유지됩니다.")
 
+def render_survey_controls(running):
+    common = read_json(COMMON_FILE)
+    surveys = all_surveys()
+    lookup = {r["survey_id"]:r for r in surveys}
+    pending = st.session_state.pop("bm_recheck", None)
+    next_work = st.session_state.pop("bm_work_next", None)
+    active_dir, _ = active_job()
+    active_sid = read_json(active_dir / "config.json").get("survey_id") if active_dir else None
+    requested = active_sid or (pending[0] if pending else next_work)
+    if requested in lookup:
+        st.session_state["bm_work"] = requested
+        st.session_state["bm_work_mode"] = "기존 조사 이어하기"
+    if pending:
+        st.session_state["bm_change_scope"] = True
+        st.session_state["bm_scope"] = "행"
+        st.session_state["bm_rows"] = pending[1]
+        st.session_state.pop("preview", None)
+    st.html('''<style>
+    .st-key-bm_survey_conditions {background:#0B2030;border:1px solid #294354;border-radius:20px;padding:20px;box-shadow:0 4px 16px #0b203022;margin-bottom:0;}
+    .st-key-bm_survey_conditions [data-testid="stVerticalBlock"] {gap:.85rem;}
+    @media(min-width:901px){
+      .st-key-bm_home_grid [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .st-key-bm_survey_conditions){align-items:stretch;}
+      .st-key-bm_home_grid [data-testid="stColumn"]:has(.st-key-bm_survey_conditions){display:flex;flex-direction:column;}
+      .st-key-bm_home_grid [data-testid="stColumn"]:has(.st-key-bm_survey_conditions) > [data-testid="stVerticalBlock"]{flex:1;}
+      .st-key-bm_survey_conditions{flex:1 0 auto;min-height:390px;}
+    }
+    .st-key-bm_survey_conditions h2,.st-key-bm_survey_conditions h3,.st-key-bm_survey_conditions [data-testid="stWidgetLabel"] p,.st-key-bm_survey_conditions [role="radiogroup"] p,.st-key-bm_survey_conditions [data-testid="stCheckbox"] p,.st-key-bm_survey_conditions [data-testid="stMetricLabel"] p,.st-key-bm_survey_conditions [data-testid="stMetricValue"] {color:#f2f7fa!important;}
+    .st-key-bm_survey_conditions [data-testid="stCaptionContainer"] p {color:#b7cbd8!important;}
+    .st-key-bm_survey_conditions [data-testid="stWidgetLabel"] p {font-weight:600;}
+    .st-key-bm_survey_conditions button[kind="primary"] {background:#29485c!important;border-color:#54768b!important;color:white!important;}
+    .st-key-bm_survey_conditions button[kind="primary"]:disabled {opacity:.45;}
+    .st-key-bm_survey_conditions button[kind="secondary"] {background:#f4f8fa!important;color:#0B2030!important;border-color:#b7cbd8!important;}
+    </style>''')
+    st.subheader("조사 조건")
+    if "bm_work_mode" not in st.session_state:
+        st.session_state["bm_work_mode"] = "기존 조사 이어하기" if st.session_state.get("bm_current_survey", "new") in lookup else "새 조사"
+    if "bm_work" not in st.session_state and st.session_state.get("bm_current_survey") in lookup:
+        st.session_state["bm_work"] = st.session_state["bm_current_survey"]
+    modes_work = ["새 조사", "기존 조사 이어하기"] if surveys else ["새 조사"]
+    if st.session_state.get("bm_work_mode") not in modes_work:
+        st.session_state["bm_work_mode"] = "새 조사"
+    work_mode = st.radio("조사 작업", modes_work, key="bm_work_mode", horizontal=True, disabled=running)
+    selected = "new"
+    if work_mode == "기존 조사 이어하기":
+        if st.session_state.get("bm_work") not in lookup:
+            st.session_state["bm_work"] = surveys[0]["survey_id"]
+        selected = st.selectbox("기존 조사 선택", list(lookup), format_func=lambda x: survey_label(lookup[x]), key="bm_work", disabled=running)
+    st.session_state["bm_current_survey"] = selected
+    saved = lookup.get(selected)
+    settings = saved or common
+    selection_changed = st.session_state.get("bm_scope_owner") != selected
+    if selection_changed or next_work or pending:
+        st.session_state["bm_scope_owner"] = selected
+        st.session_state["bm_change_scope"] = bool(pending)
+        if saved:
+            st.session_state["bm_scope"] = "행" if pending else saved["mode"]
+            target_value = saved.get("target")
+            if saved["mode"] == "행" and not pending:
+                st.session_state["bm_rows"] = ", ".join(map(str, target_value)) if isinstance(target_value, list) else str(target_value or "")
+        st.session_state.pop("preview", None)
+    has_file = bool(settings.get("input_file") and Path(settings["input_file"]).is_file())
+    if has_file:
+        file_label = escape(str(settings.get("name", Path(settings["input_file"]).name)))
+        period_label = f"{settings['year']}년 {settings['month']}월"
+    else:
+        file_label = "등록된 조사 파일이 없습니다."
+        period_label = "조사 설정 필요"
+    st.html(f'<div style="background:#172f40;border:1px solid #29495b;border-radius:12px;padding:14px;overflow-wrap:anywhere"><div style="font-size:12px;color:#a9c1ce;margin-bottom:8px">{"기존 조사 정보" if saved else "현재 조사 설정"}</div><div style="font-size:17px;font-weight:700;color:#f2f7fa">{period_label}</div><div style="font-size:12px;color:#b5c6d0;margin-top:7px">{file_label}</div></div>')
+    if not saved and st.button("조사 파일 및 연월 설정" if has_file else "조사 파일 등록하기", icon=":material/settings:", key="home_open_settings", width="stretch", disabled=running):
+        st.session_state["bm_nav_pending"] = "Settings"
+        st.rerun()
+    if not has_file:
+        st.info("기존 조사 파일을 찾을 수 없습니다. 원래 위치에 파일을 복원해 주세요." if saved else "Settings에서 원본 조사표와 공통 설정을 먼저 저장하세요."); return
+    modes = ["지역","행","대상처","주소","여러지역","조합","전체"]
+    if saved:
+        original_target = saved.get("target")
+        target_label = ", ".join(map(str, original_target)) if isinstance(original_target, list) else str(original_target or "")
+        st.caption(f"기존 조사 범위: {saved['mode']}" + (f" · {target_label}" if target_label else ""))
+        st.caption("기존 결과 유지 · 전체/조합은 완료 주소지 건너뛰기 · 나머지 범위는 선택 대상 재조사")
+        change_scope = st.checkbox("조사 범위 변경", key="bm_change_scope", disabled=running)
+    else:
+        change_scope = True
+    if saved and not change_scope:
+        mode, raw = saved["mode"], saved.get("target")
+        if mode == "행" and isinstance(raw, list):
+            raw = ", ".join(map(str, raw))
+    else:
+        if "bm_rows" not in st.session_state:
+            st.session_state["bm_rows"] = "8"
+        scope_col, target_col = st.columns(2)
+        with scope_col:
+            mode = st.selectbox("조사 범위",modes,key="bm_scope",disabled=running)
+        with target_col:
+            if mode=="지역": raw=st.selectbox("조사 지역",REGIONS,index=REGIONS.index(saved.get("target")) if saved and saved.get("mode")=="지역" and saved.get("target") in REGIONS else 9,disabled=running)
+            elif mode=="행": raw=st.text_input("Excel 행 번호 (쉼표 구분)",key="bm_rows",disabled=running)
+            elif mode=="대상처": raw=st.text_input("대상처명 (정확하게)",value=str(saved.get("target") or "") if saved and saved.get("mode")=="대상처" else "",disabled=running)
+            elif mode=="주소": raw=st.text_input("조사표 H열 주소",value=str(saved.get("target") or "") if saved and saved.get("mode")=="주소" else "",disabled=running)
+            elif mode=="여러지역": raw=st.multiselect("지역 여러 개",REGIONS,default=saved.get("target") if saved and saved.get("mode")=="여러지역" else ["대전","세종"],disabled=running)
+            elif mode=="조합": raw=st.multiselect("조사 조합",list(GROUPS),default=saved.get("target") if saved and saved.get("mode")=="조합" else [1],format_func=lambda n:f"{n}조합 ({GROUPS[n]})",disabled=running)
+            else: raw=None
+    signature=preview_signature(selected,settings,mode,raw)
+    if st.button("조사 대상 미리보기",icon=":material/preview:",disabled=running,width="stretch"):
+        st.session_state.pop("preview",None)
+        try:
+            target=validated_target(mode,raw)
+            base=Path(saved["output_file"]) if saved else OUTPUT_DIR / f"preview_{uuid.uuid4().hex}.xlsx"
             with st.spinner("조사 대상 확인 중..."):
-                # 엔진 자체의 대상 검증을 사용하되 실조사는 실행하지 않음.
                 with redirect_stdout(io.StringIO()):
-                    result = run_survey(
-                        month=month, year=year, input_file=str(source), output_file=str(output_file),
-                        mode=mode, target=target, new_survey=False, preview_only=True,
-                    )
-                display_file = source
-                # 행/대상처 이어하기는 엔진이 기존 결과를 우선 읽는 경우가 있어 표시 데이터도 일치시킴.
-                if survey:
-                    full_path = Path(survey["result_file"])
-                    if mode in ("행", "대상처") and full_path.exists():
-                        display_file = full_path
-                    elif output_file.exists():
-                        display_file = output_file
-                rows = display_rows(display_file, result["selected_rows"])
+                    result=run_survey(month=settings["month"],year=settings["year"],input_file=settings["input_file"],output_file=str(base),mode=mode,target=target,preview_only=True,shared_result=True)
+                display=Path(result["output_file"])
+                if not display.exists(): display=base if base.exists() else Path(settings["input_file"])
+                rows=display_rows(display,result["selected_rows"])
+            st.session_state["preview"]={"signature":signature,"rows":rows,"target":target}
+        except Exception as exc: st.error(f"미리보기 실패: {exc}")
+    preview=st.session_state.get("preview")
+    if not preview or preview["signature"]!=signature or running: return
+    st.divider()
+    st.subheader("미리보기 결과")
+    p1, p2 = st.columns(2)
+    p1.metric("선택한 대상처", f"{len(preview['rows']):,}개")
+    p2.metric("조사 월", f"{settings['year']}.{settings['month']}월")
+    st.dataframe(preview["rows"],hide_index=True,height=230,width="stretch")
+    start_info, start_art = st.columns([5, 1], vertical_alignment="center")
+    with start_info:
+        agreed=st.checkbox("조사 대상과 실행 방식을 확인했습니다. 실제 BlueStacks 조사를 시작합니다.",key="confirm_"+signature[:16])
+        run_clicked=st.button("실제 조사 시작",icon=":material/play_arrow:",type="primary",disabled=not agreed,width="stretch")
+    with start_art:
+        start_img=art_path("start_glasses.webp")
+        if start_img and start_img.exists():
+            st.image(str(start_img),width="stretch")
+    if run_clicked:
+        try:
+            if not (Path(settings["bluestacks_dir"])/"HD-Adb.exe").is_file(): raise FileNotFoundError("BlueStacks HD-Adb.exe를 찾지 못했습니다.")
+            if saved: survey=dict(saved); base=Path(saved["output_file"])
+            else:
+                sid="survey-"+uuid.uuid4().hex[:12]; folder=OUTPUT_DIR/sid; folder.mkdir()
+                base=folder/f"{datetime.now():%Y.%m.%d}. 외식배달비조사(조사표).xlsx"
+                survey=dict(settings,survey_id=sid,created_at=datetime.now().isoformat(timespec="seconds"),output_file=str(base))
+            survey.update(mode=mode,target=preview["target"],selected_total=len(preview["rows"]),result_file=str(expected_result_file(base,"전체")),shared_result=True)
+            job=launch_job(survey)
+            save_json(RUNS_DIR/f"{survey['survey_id']}.json",survey)
+            st.session_state["job_dir"]=str(job)
+            st.session_state["bm_work_next"]=survey["survey_id"]
+            st.session_state.pop("preview",None); st.rerun()
+        except Exception as exc: st.error(f"조사 시작 실패: {exc}")
 
-            st.session_state["preview"] = {
-                "signature": signature,
-                "rows": rows,
-                "month": month,
-                "year": year,
-                "mode": mode,
-                "target": target,
-                "selected_total": len(rows),
-                "input_file": str(source),
-                "blue_dir": blue_dir,
-                "resume_survey": survey,
-            }
-        except Exception as exc:
-            st.error(f"미리보기 실패: {exc}")
 
-    preview = st.session_state.get("preview")
-    if preview and preview["signature"] == signature and not running:
-        st.divider()
-        st.subheader("3. 미리보기 결과")
-        p1, p2 = st.columns(2)
-        p1.metric("선택한 대상처", f"{preview['selected_total']:,}개")
-        p2.metric("조사 월", f"{preview['year']}.{preview['month']}월")
-        st.dataframe(preview["rows"], hide_index=True, width="stretch", height=310)
-        st.caption("실제 조사 결과는 연간 원본 조사표의 이전 월 자료와 서식을 유지합니다. 12월 결과는 오른쪽에 추가됩니다.")
-
-        if start_type == "기존 작업 이어하기":
-            survey = preview["resume_survey"]
-            if Path(survey["result_file"]).exists():
-                st.info("기존 Excel에 저장된 결과를 유지하고 이어서 실행합니다.")
-            elif latest_attempt(survey["survey_id"]):
-                st.warning("이전 작업에서 저장된 결과 파일이 없습니다. 오류 로그를 먼저 확인하세요.")
-
-        confirmation_key = "confirm_" + preview["signature"][:16]
-        with st.container():
-            start_info, start_art = st.columns([5, 1], vertical_alignment="center")
-            with start_info:
-                agreed = st.checkbox("조사 대상과 실행 방식을 확인했습니다. 실제 BlueStacks 조사를 시작합니다.", key=confirmation_key)
-                run_clicked=st.button("실제 조사 시작",icon=":material/play_arrow:",disabled=not agreed,type="primary",width="stretch",key="start_actual_survey")
-            with start_art:
-                start_img = art_path("start_glasses.webp")
-                if start_img and start_img.exists():
-                    st.image(str(start_img), width=140)
-        if run_clicked:
-            try:
-                if preview["signature"] != signature:
-                    raise RuntimeError("조사 조건이 변경됐습니다. 미리보기를 다시 해주세요.")
-                if not (Path(preview["blue_dir"]) / "HD-Adb.exe").is_file():
-                    raise FileNotFoundError("BlueStacks HD-Adb.exe를 찾지 못했습니다. 고급 설정을 확인해 주세요.")
-                if start_type == "새 조사 시작":
-                    survey_id = "survey-" + uuid.uuid4().hex[:12]
-                    run_folder = OUTPUT_DIR / survey_id
-                    run_folder.mkdir(parents=True, exist_ok=False)
-                    persisted_input = DATA_DIR / f"{survey_id}.xlsx"
-                    shutil.copy2(Path(preview["input_file"]), persisted_input)
-                    base_output = run_folder / f"{datetime.now().year}.{datetime.now().month:02d}.{datetime.now().day:02d}. 외식배달비조사(조사표).xlsx"
-                    survey = {
-                        "survey_id": survey_id,
-                        "created_at": datetime.now().isoformat(timespec="seconds"),
-                        "month": preview["month"],
-                        "year": preview["year"],
-                        "mode": preview["mode"],
-                        "target": preview["target"],
-                        "selected_total": preview["selected_total"],
-                        "input_file": str(persisted_input),
-                        "output_file": str(base_output),
-                        "result_file": str(expected_result_file(base_output, preview["mode"])),
-                        "bluestacks_dir": preview["blue_dir"],
-                    }
-                    save_json(RUNS_DIR / f"{survey_id}.json", survey)
-                else:
-                    survey = preview["resume_survey"]
-                    if not Path(survey["input_file"]).is_file():
-                        raise FileNotFoundError("저장된 원본 Excel이 없습니다.")
-                current_job = launch_job(survey)
-                st.session_state["job_dir"] = str(current_job)
-                # 조사 시작 후에도 Settings 화면에서 진행 상태를 볼 수 있게 유지.
-                st.session_state.pop("preview", None)
-                st.rerun()
-            except Exception as exc:
-                st.error(f"조사 시작 실패: {exc}")
-    elif preview and preview["signature"] != signature and not running:
-        st.info("조사 조건이 바뀌었어. 미리보기를 다시 누르면 실제 조사 버튼이 활성화돼.")
+def render_faq():
+    img = art_img('log_worry.webp','height:110px;max-width:30%;object-fit:contain;','고민 배민')
+    st.html(f'<section class="bm-panel" style="display:flex;align-items:center;justify-content:space-between"><div><div class="bm-font" style="font-size:28px;color:#087f7b">자주 묻는 질문</div><div class="bm-caption">조사 중 궁금한 사항을 확인해 보세요!</div></div>{img}</section>')
+    groups = [
+        ("조사 실행 및 오류 해결", [
+            ("조사 중 오류가 발생했어요. 어떻게 해야 하나요?", "Home의 실시간 조사 로그 또는 Results → 상세 로그에서 오류를 확인하세요. BlueStacks와 배달의민족 앱의 실행 상태를 확인하고 오류 원인을 해결한 후 기존 조사 이어하기로 다시 실행하세요."),
+            ("기존 조사 이어하기는 어떤 기능인가요?", "기존 파일, 연월 및 마지막 조사 범위를 불러와 기존 결과 Excel을 유지하면서 조사를 진행합니다. 다른 범위를 조사하려면 조사 범위 변경을 체크하세요. 전체·조합 조사는 저장 완료된 주소지를 건너뛰며, 지역·행·대상처·주소·여러지역 조사는 선택한 범위를 다시 조사합니다. 강제 종료 시 마지막 저장 이후의 결과는 유실될 수 있습니다."),
+            ("오류가 어디서, 왜 발생했는지 모르겠어요.", "Home의 실시간 조사 로그 또는 Results → 상세 로그에서 `[UI 진단 저장]` 메시지의 오류 ID와 경로를 확인하세요. 프로그램 폴더 내 `debug_captures/`의 해당 오류 폴더에서 동일한 ID의 LOG와 XML 파일을 확인할 수 있습니다. 동일 대상처에서 여러 오류가 발생한 경우 최초 오류부터 발생 순서대로 확인하세요. 진단 파일이 없는 경우 실행 로그를 확인하세요."),
+            ("LOG 파일과 XML 파일은 어디에 사용되나요?", "**LOG — 조사 과정 누적 기록**\n\n대상처 검색, 주소 설정, 배달비 수집, 사업자정보 및 메뉴 확인 등 조사 과정에서 출력된 내용을 오류 발생 시점까지 기록합니다. 어느 단계까지 정상적으로 진행되었고 어디서 오류가 발생했는지 확인하는 데 사용됩니다. Python 예외 발생 시 오류 함수와 코드 위치도 확인할 수 있습니다. 조사 종료 및 저장 단계의 오류는 해당 단계의 로그가 기록될 수 있습니다.\n\n**XML — 오류 발생 당시 화면 구조 기록**\n\n자동화 도구가 읽을 수 있는 화면 요소의 명칭, 위치 좌표, 계층 구조, 클릭 가능 여부 등을 저장합니다. 배달의민족 앱 업데이트로 화면 구성이나 버튼 위치, 요소명이 변경된 경우 기존 코드의 탐색 조건과 실제 화면 구조를 비교하여 수정하는 데 활용됩니다. 예상하지 못한 팝업이나 다른 화면으로 이동한 경우에도 화면 상태를 파악할 수 있습니다.\n\n오류 원인 분석이나 코드 수정이 필요한 경우 동일한 오류 ID의 LOG와 XML을 함께 확인하세요. 진단 자료에는 조사 정보가 포함될 수 있으므로 내부자료로 관리하세요."),
+            ("조사 도중 프로그램을 종료해도 되나요?", "Home의 전체 조사 안전 중단 버튼을 이용하세요. 다음 Excel 저장 지점에서 중단되므로 즉시 멈추지 않을 수 있습니다. 중단 완료를 확인한 후 프로그램을 종료하세요.")]),
+        ("조사 결과 및 재조사", [
+            ("사람 확인 대상은 무엇인가요?", "자동확정되지 않은 메뉴·주소·복수 및 유사 대상처·신규 대상처 등을 의미합니다. 사람 확인 상세에서 검토 사유를 확인하세요. 신규 대상처 추천은 최종 선정이 아닙니다."),
+            ("특정 대상처만 다시 조사하고 싶어요.", "Home에서 기존 조사 이어하기를 선택하고 해당 작업을 선택한 후 조사 범위 변경을 체크하고 행 또는 대상처를 지정하세요. 기존 결과를 유지하면서 선택한 대상을 다시 조사합니다. 미리보기에서 대상처를 확인한 후 실행하세요."),
+            ("조사 결과는 어디에 저장되나요?", "Home 또는 Results에서 Excel 결과를 다운로드할 수 있습니다. 로컬 결과 파일은 프로젝트의 `output/` 폴더에 저장됩니다.")]),
+        ("실행 환경 및 유지보수", [
+            ("BlueStacks 연결이 되지 않아요.", "BlueStacks와 배달의민족 앱 실행 여부, ADB 활성화 여부를 확인하세요. Settings에서 BlueStacks 설치 폴더를 확인하고 필요하면 변경하세요."),
+            ("연도가 바뀌어도 사용할 수 있나요?", "Settings에서 조사 연도와 월을 변경하세요. 조사표의 필수 열 구조와 연월 제목 형식을 유지하고 해당 조사월의 전월 자료를 포함해야 합니다."),
+            ("배달의민족 앱 업데이트 이후 조사가 되지 않아요.", "앱 화면 구성이나 검색 방식이 변경되었을 수 있습니다. 상세 로그와 오류 진단 자료를 확인하고 필요한 경우 관련 코드를 수정하세요. 수정 후 소수 대상처로 먼저 테스트하세요.")])]
+    for heading, questions in groups:
+        st.markdown(f"### {heading}")
+        for question, answer in questions:
+            with st.expander("Q. " + question, expanded=False):
+                st.markdown(answer)
 
 
 def recent_job_dir(active_dir: Path | None) -> Path | None:
     if active_dir is not None:
         return active_dir
-    value = st.session_state.get('job_dir')
-    if value and Path(value).is_dir():
-        return Path(value)
-    paths = list(JOBS_DIR.glob('job-*'))
-    return max(paths, key=lambda p:p.stat().st_mtime) if paths else None
+    selected = st.session_state.get("bm_current_survey", "new")
+    if selected == "new":
+        return None
+    return latest_attempt(selected)
 
 
 # UI navigation. Stored survey/job states and engine calls above remain unchanged.
 NAV_MAP={'🛵 조사 현황':'Home','⚙️ 조사 설정':'Settings','📊 조사 결과':'Results','🔎 사람 확인':'사람 확인','📝 상세 로그':'상세 로그'}
 if 'bm_nav_pending' in st.session_state:
     pending=st.session_state.pop('bm_nav_pending'); st.session_state['bm_nav']=NAV_MAP.get(pending,pending)
-if st.session_state.get('bm_nav') not in ('Home','Settings','Results','사람 확인','상세 로그'): st.session_state['bm_nav']='Home'
+if st.session_state.get('bm_nav') not in ('Home','Settings','Results','사람 확인','상세 로그','FAQ'): st.session_state['bm_nav']='Home'
 page=st.session_state['bm_nav']; CONTACT_EMAIL=os.environ.get('BAEMIN_CONTACT_EMAIL','').strip()
 
 if 'bm_side_compact' not in st.session_state: st.session_state['bm_side_compact']=False
@@ -1242,6 +1232,7 @@ section[data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"]{{displa
 /* Reset Streamlit's button spacing, then align icon and text to explicit columns. */
 section[data-testid="stSidebar"] .st-key-nav_home button,
 section[data-testid="stSidebar"] .st-key-nav_settings button,
+section[data-testid="stSidebar"] .st-key-nav_faq button,
 section[data-testid="stSidebar"] .st-key-nav_results button,
 section[data-testid="stSidebar"] .st-key-nav_logs button,
 section[data-testid="stSidebar"] .st-key-nav_review button{{
@@ -1257,6 +1248,7 @@ section[data-testid="stSidebar"] .st-key-nav_review button{{
 }}
 section[data-testid="stSidebar"] .st-key-nav_home button > :first-child,
 section[data-testid="stSidebar"] .st-key-nav_settings button > :first-child,
+section[data-testid="stSidebar"] .st-key-nav_faq button > :first-child,
 section[data-testid="stSidebar"] .st-key-nav_results button > :first-child,
 section[data-testid="stSidebar"] .st-key-nav_logs button > :first-child,
 section[data-testid="stSidebar"] .st-key-nav_review button > :first-child{{
@@ -1265,6 +1257,7 @@ section[data-testid="stSidebar"] .st-key-nav_review button > :first-child{{
 }}
 section[data-testid="stSidebar"] .st-key-nav_home button [data-testid="stMarkdownContainer"],
 section[data-testid="stSidebar"] .st-key-nav_settings button [data-testid="stMarkdownContainer"],
+section[data-testid="stSidebar"] .st-key-nav_faq button [data-testid="stMarkdownContainer"],
 section[data-testid="stSidebar"] .st-key-nav_results button [data-testid="stMarkdownContainer"],
 section[data-testid="stSidebar"] .st-key-nav_logs button [data-testid="stMarkdownContainer"],
 section[data-testid="stSidebar"] .st-key-nav_review button [data-testid="stMarkdownContainer"]{{
@@ -1273,17 +1266,20 @@ section[data-testid="stSidebar"] .st-key-nav_review button [data-testid="stMarkd
 }}
 section[data-testid="stSidebar"] .st-key-nav_home button p,
 section[data-testid="stSidebar"] .st-key-nav_settings button p,
+section[data-testid="stSidebar"] .st-key-nav_faq button p,
 section[data-testid="stSidebar"] .st-key-nav_results button p,
 section[data-testid="stSidebar"] .st-key-nav_logs button p,
 section[data-testid="stSidebar"] .st-key-nav_review button p{{margin:0!important;text-align:left!important;white-space:nowrap!important}}
 section[data-testid="stSidebar"] .st-key-nav_home button:hover,
 section[data-testid="stSidebar"] .st-key-nav_settings button:hover,
+section[data-testid="stSidebar"] .st-key-nav_faq button:hover,
 section[data-testid="stSidebar"] .st-key-nav_results button:hover,
 section[data-testid="stSidebar"] .st-key-nav_logs button:hover,
 section[data-testid="stSidebar"] .st-key-nav_review button:hover{{background:#193b4c!important;color:#fff!important}}
 /* Expanded selection: one consistent left accent, not a different centered icon. */
 section[data-testid="stSidebar"] .st-key-nav_home button[kind="primary"],
 section[data-testid="stSidebar"] .st-key-nav_settings button[kind="primary"],
+section[data-testid="stSidebar"] .st-key-nav_faq button[kind="primary"],
 section[data-testid="stSidebar"] .st-key-nav_results button[kind="primary"]{{
   background:#24495e!important;color:#fff!important;
   box-shadow:inset 3px 0 #2ac1bc!important;font-weight:700!important;
@@ -1318,13 +1314,13 @@ section[data-testid="stSidebar"] .st-key-nav_review button[kind="primary"]{{
 {'section[data-testid="stSidebar"] .bm-side-footer span{display:none!important}section[data-testid="stSidebar"] .bm-side-footer a{display:flex!important;align-items:center!important;justify-content:center!important;width:32px;height:32px}' if small else ''}
 /* Compact mode: each actual Streamlit widget root occupies the SAME full rail width.
    Center the wrapper first; margin:auto on the button alone is not reliable. */
-{'section[data-testid="stSidebar"] .st-key-nav_home,section[data-testid="stSidebar"] .st-key-nav_settings,section[data-testid="stSidebar"] .st-key-nav_results{display:flex!important;align-items:center!important;justify-content:center!important;width:100%!important;margin:0!important;padding:0!important;min-width:0!important}section[data-testid="stSidebar"] .st-key-nav_home [data-testid="stButton"],section[data-testid="stSidebar"] .st-key-nav_settings [data-testid="stButton"],section[data-testid="stSidebar"] .st-key-nav_results [data-testid="stButton"]{display:flex!important;align-items:center!important;justify-content:center!important;width:100%!important;padding:0!important;margin:0!important}section[data-testid="stSidebar"] .bm-side-logo{margin-inline:auto!important}section[data-testid="stSidebar"] .st-key-sidebar_toggle{padding-right:10px!important}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home,section[data-testid="stSidebar"] .st-key-nav_settings,section[data-testid="stSidebar"] .st-key-nav_faq,section[data-testid="stSidebar"] .st-key-nav_results{display:flex!important;align-items:center!important;justify-content:center!important;width:100%!important;margin:0!important;padding:0!important;min-width:0!important}section[data-testid="stSidebar"] .st-key-nav_home [data-testid="stButton"],section[data-testid="stSidebar"] .st-key-nav_settings [data-testid="stButton"],section[data-testid="stSidebar"] .st-key-nav_faq [data-testid="stButton"],section[data-testid="stSidebar"] .st-key-nav_results [data-testid="stButton"]{display:flex!important;align-items:center!important;justify-content:center!important;width:100%!important;padding:0!important;margin:0!important}section[data-testid="stSidebar"] .bm-side-logo{margin-inline:auto!important}section[data-testid="stSidebar"] .st-key-sidebar_toggle{padding-right:10px!important}' if small else ''}
 /* Compact rail: fixed 42×42 hit area; highlight is a short underline UNDER the icon. */
-{'section[data-testid="stSidebar"] .st-key-nav_home button,section[data-testid="stSidebar"] .st-key-nav_settings button,section[data-testid="stSidebar"] .st-key-nav_results button{width:42px!important;flex:0 0 42px!important;height:42px!important;min-height:42px!important;grid-template-columns:1fr!important;justify-items:center!important;place-items:center!important;column-gap:0!important;padding:0!important;margin:0!important;border-radius:11px!important;background:transparent!important;box-shadow:none!important}' if small else ''}
-{'section[data-testid="stSidebar"] .st-key-nav_home button[kind="primary"],section[data-testid="stSidebar"] .st-key-nav_settings button[kind="primary"],section[data-testid="stSidebar"] .st-key-nav_results button[kind="primary"]{background:#173a4c!important;box-shadow:none!important;color:#35d6c9!important}' if small else ''}
-{'section[data-testid="stSidebar"] .st-key-nav_home button[kind="primary"]::after,section[data-testid="stSidebar"] .st-key-nav_settings button[kind="primary"]::after,section[data-testid="stSidebar"] .st-key-nav_results button[kind="primary"]::after{content:"";position:absolute;left:13px;bottom:3px;top:auto;right:auto;width:16px;height:2px;border:0;border-radius:2px;background:#2ac1bc}' if small else ''}
-{'section[data-testid="stSidebar"] .st-key-nav_home button [data-testid="stMarkdownContainer"],section[data-testid="stSidebar"] .st-key-nav_settings button [data-testid="stMarkdownContainer"],section[data-testid="stSidebar"] .st-key-nav_results button [data-testid="stMarkdownContainer"]{display:none!important}' if small else ''}
-{'section[data-testid="stSidebar"] .st-key-nav_home button > :first-child,section[data-testid="stSidebar"] .st-key-nav_settings button > :first-child,section[data-testid="stSidebar"] .st-key-nav_results button > :first-child{grid-column:1!important;justify-self:center!important}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home button,section[data-testid="stSidebar"] .st-key-nav_settings button,section[data-testid="stSidebar"] .st-key-nav_faq button,section[data-testid="stSidebar"] .st-key-nav_results button{width:42px!important;flex:0 0 42px!important;height:42px!important;min-height:42px!important;grid-template-columns:1fr!important;justify-items:center!important;place-items:center!important;column-gap:0!important;padding:0!important;margin:0!important;border-radius:11px!important;background:transparent!important;box-shadow:none!important}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home button[kind="primary"],section[data-testid="stSidebar"] .st-key-nav_settings button[kind="primary"],section[data-testid="stSidebar"] .st-key-nav_faq button[kind="primary"],section[data-testid="stSidebar"] .st-key-nav_results button[kind="primary"]{background:#173a4c!important;box-shadow:none!important;color:#35d6c9!important}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home button[kind="primary"]::after,section[data-testid="stSidebar"] .st-key-nav_settings button[kind="primary"]::after,section[data-testid="stSidebar"] .st-key-nav_faq button[kind="primary"]::after,section[data-testid="stSidebar"] .st-key-nav_results button[kind="primary"]::after{content:"";position:absolute;left:13px;bottom:3px;top:auto;right:auto;width:16px;height:2px;border:0;border-radius:2px;background:#2ac1bc}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home button [data-testid="stMarkdownContainer"],section[data-testid="stSidebar"] .st-key-nav_settings button [data-testid="stMarkdownContainer"],section[data-testid="stSidebar"] .st-key-nav_faq button [data-testid="stMarkdownContainer"],section[data-testid="stSidebar"] .st-key-nav_results button [data-testid="stMarkdownContainer"]{display:none!important}' if small else ''}
+{'section[data-testid="stSidebar"] .st-key-nav_home button > :first-child,section[data-testid="stSidebar"] .st-key-nav_settings button > :first-child,section[data-testid="stSidebar"] .st-key-nav_faq button > :first-child,section[data-testid="stSidebar"] .st-key-nav_results button > :first-child{grid-column:1!important;justify-self:center!important}' if small else ''}
 /* The toggle belongs to the top right, never adds a full-width navigation row. */
 .st-key-sidebar_toggle{{display:flex!important;justify-content:flex-end!important;
   margin:0 0 2px!important;padding:0!important}}
@@ -1372,13 +1368,15 @@ with st.sidebar:
             nav('상세 로그',':material/description:','nav_logs','상세 로그',child=True)
             nav('사람 확인',':material/fact_check:','nav_review','사람 확인',child=True)
 
+    nav('FAQ',':material/help_outline:','nav_faq','FAQ')
+
     github='https://github.com/shinwltn/baemin-delivery-fee-automation'
     email=f'<a href="mailto:{escape(CONTACT_EMAIL,quote=True)}" title="Email"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 7 10 6 10-6"/></svg><span>Email</span></a>' if CONTACT_EMAIL else ''
     st.html(f'<div class="bm-side-footer"><a href="{github}" target="_blank" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m8 8-4 4 4 4m8-8 4 4-4 4M14 4l-4 16"/></svg><span>GitHub</span></a>{email}</div>')
 
 render_header(home=page=='Home')
 active_dir,_=active_job(); job_dir=recent_job_dir(active_dir); running=active_dir is not None
-if page!='Home':
+if page not in ('Home','FAQ'):
     @st.fragment(run_every='2s')
     def mini_live_progress():
         active,_=active_job(); current=recent_job_dir(active)
@@ -1389,16 +1387,29 @@ if page!='Home':
             st.session_state['finished_job_rerun']=current.name; st.rerun()
     mini_live_progress()
 if page=='Home':
-    @st.fragment(run_every='2s')
-    def home_live():
-        active,_=active_job(); current=recent_job_dir(active)
-        if current and current.is_dir():
-            status=read_json(current/'status.json')
-            if active is None and status.get('state') in ('completed','failed','interrupted') and st.session_state.get('finished_job_rerun')!=current.name:
-                st.session_state['finished_job_rerun']=current.name; st.rerun()
-        render_home(current)
-    home_live()
+    with st.container(key="bm_home_grid"):
+        left, right = st.columns([1.85, 1], gap="medium")
+        # Process selection before rendering either live panel, so both use the same job.
+        with right:
+            with st.container(key="bm_survey_conditions"):
+                render_survey_controls(running)
+            @st.fragment(run_every='2s')
+            def home_results_live():
+                active,_=active_job()
+                render_home(recent_job_dir(active), 'right')
+            home_results_live()
+        with left:
+            @st.fragment(run_every='2s')
+            def home_live():
+                active,_=active_job(); current=recent_job_dir(active)
+                if current and current.is_dir():
+                    status=read_json(current/'status.json')
+                    if active is None and status.get('state') in ('completed','failed','interrupted') and st.session_state.get('finished_job_rerun')!=current.name:
+                        st.session_state['finished_job_rerun']=current.name; st.rerun()
+                render_home(current, 'left')
+            home_live()
 elif page=='Settings': render_settings(running)
+elif page=='FAQ': render_faq()
 else:
     if page=='상세 로그': st.toggle('로그 실시간 자동 갱신',value=False,key='bm_log_live',help='끄면 로그를 읽는 동안 화면이 자동 갱신되지 않습니다.')
     refresh='2s' if page!='상세 로그' or st.session_state.get('bm_log_live',False) else None

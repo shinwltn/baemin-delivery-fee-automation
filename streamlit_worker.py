@@ -231,6 +231,7 @@ def main(config_path: Path) -> None:
             new_survey=False,  # 초기화 입력을 요구하지 않도록 고유 파일을 사용.
             bluestacks_dir=config["bluestacks_dir"],
             preview_only=False,
+            shared_result=config.get("shared_result", False),
         )
         status["state"] = "completed"
         status["processed"] = selected_total
@@ -250,7 +251,7 @@ def main(config_path: Path) -> None:
         first_arg = exc.args[0] if exc.args and isinstance(exc.args[0], str) else str(exc)
         short_message = str(first_arg).splitlines()[0][:240]
         status["error"] = f"{type(exc).__name__}: {short_message}"
-        status["last_message"] = "조사 중 오류 발생. [UI 진단 저장]의 오류 ID 폴더에서 3개 파일을 확인하세요."
+        status["last_message"] = "조사 중 오류 발생. [UI 진단 저장]의 오류 ID 폴더에서 LOG 및 XML 파일을 확인하세요."
         print("===== 조사 오류 =====")
         print(status["error"])
         print("진단 자료가 저장되었다면 위 [UI 진단 저장]의 ID로 debug_captures 폴더를 확인하세요.")

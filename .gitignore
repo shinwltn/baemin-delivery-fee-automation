@@ -26,9 +26,13 @@ logs/
 data/
 output/
 debug/
+debug_captures/
 
 # IDE settings
 .vscode/
 .idea/
 
-run_survey.ipynbbaemin_delivery_fee_survey.ipynb
+# Development and test notebooks
+run_survey.ipynb
+run_survey_template.ipynb
+baemin_delivery_fee_survey*.ipynb
